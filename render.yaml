@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: market-radar
+    runtime: node
+    region: singapore
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    envVars:
+      - key: NODE_ENV
+        value: production
