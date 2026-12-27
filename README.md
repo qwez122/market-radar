@@ -1,32 +1,10 @@
-# 币安雷达
+# 币安雷达（Render 版）
 
-网页版加密市场雷达。打开页面后会用公开行情计算各板块，并大约每 5 分钟自动刷新。
+币安 USDT 永续雷达：涨幅/跌幅榜、八线起爆候选（4h）、OI 异动、资金费率、成交额 Top100。
+Python stdlib only，免 key，数据走 www.binance.com 代理 fapi，缓存 15 分钟。
 
-## Render 独立部署
+本地运行：`PORT=8080 python3 app.py`，打开 http://localhost:8080
 
-仓库根目录的 `render.yaml` 可在 Render Free Web Service（新加坡）部署。未设置 `DATABASE_URL` 时，快照、扫描锁、限流暂停和补齐进度会写到 `/tmp/market-radar-state.json`。设置了 `DATABASE_URL` 时仍使用 Postgres。
-
-健康检查路径是 `/api/health`。
-
-## 本地运行
-
-```bash
-npm install
-npm run dev
-```
-
-浏览器打开 http://localhost:3000
-
-首次计算大约需要 1 分钟。之后接口会返回缓存结果，后台继续按 5 分钟重算。
-
-## 数据
-
-- 币安 U 本位永续公开接口（行情、K 线、持仓、资金费率）
-- Hyperliquid 公开接口
-- Yahoo Finance：COMEX 黄金 GC=F、纳指期货 NQ=F
-- CFTC 黄金持仓
-- CoinPaprika：ATH 回撤；流通市值在币安 CMC 流通量缺失时备用
-
-不需要任何 API Key。所有数字都来自当时的公开数据；某个板块算不出来时，页面会直接写明，不会填假数据。
-
-仅供参考，不构成投资建议。
+Render 部署：New → Blueprint → 选本仓库（render.yaml 已定 Singapore 免费版），
+或 New → Web Service 手动选 Singapore / Free，Start Command `python3 app.py`。
+注意地区必须 Singapore 或 Frankfurt，美国区币安 API 回 451。免费版闲置 15 分钟休眠，打开约 1 分钟唤醒。

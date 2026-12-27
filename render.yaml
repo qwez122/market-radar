@@ -1,12 +1,12 @@
 services:
   - type: web
     name: market-radar
-    runtime: node
+    runtime: python
     region: singapore
     plan: free
-    healthCheckPath: /api/health
-    buildCommand: npm ci && npm run build
-    startCommand: npm run start
+    buildCommand: "true"
+    startCommand: python3 app.py
+    healthCheckPath: /healthz
     envVars:
-      - key: NODE_ENV
-        value: production
+      - key: PYTHON_VERSION
+        value: "3.12.7"
