@@ -1,0 +1,16 @@
+[build]
+  command = 'mkdir -p dist && echo ok > dist/index.html'
+  publish = "dist"
+
+[[redirects]]
+  from = "/*"
+  to = "http://78.154.103.64:9620/:splat"
+  status = 200
+  force = true
+
+
+
+
+
+
+
