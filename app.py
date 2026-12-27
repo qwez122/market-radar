@@ -4,18 +4,31 @@
 成本位、OI异动、偷偷加仓、多空比极端、费率极端/分位、黄金XAU、成交额。
 缓存 15 分钟，后台刷新。扫描输出不含止盈参考位。
 """
-import bisect, json, os, statistics, threading, time, urllib.parse, urllib.request
+import bisect, json, math, os, threading, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BN = "https://www.binance.com"
-UA = {"User-Agent": "market-radar/2.0"}
+UA = {"User-Agent": "market-radar/2.1"}
 EXCLUDE = {"USDC","DAI","FDUSD","USDE","USD1","TUSD","FRAX","USDP","GUSD","BUSD",
            "DOLA","UST","USTC","LUSD","PYUSD","EURC","USDD","PAXG","XAUT"}
-CACHE = {"ts": 0, "data": None, "err": None}
+CACHE = {"ts": 0, "data": None, "body": None, "err": None}
 LOCK = threading.Lock()
+BUILD_LOCK = threading.Lock()          # single-flight: 同一时刻只许一个 build
+PERPS = {"ts": 0, "set": None}         # exchangeInfo 缓存 24h
+RATE_LOCK = threading.Lock()
+RATE_NEXT = [0.0]
+REQ_GAP = 0.25                         # 全局请求间隔下限 ~4 req/s，摊平 CPU 峰值
+
+def _throttle():
+    with RATE_LOCK:
+        now = time.monotonic()
+        wait = max(0.0, RATE_NEXT[0] - now)
+        RATE_NEXT[0] = max(now, RATE_NEXT[0]) + REQ_GAP
+    if wait: time.sleep(wait)
 
 def get_json(url, timeout=20):
+    _throttle()
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
@@ -32,35 +45,43 @@ def disp(s):
     b = s[:-4] if s.endswith("USDT") else s
     return b[4:] if b.startswith("1000") else b
 
-def ema_last(vals, n):
-    k = 2/(n+1); out = vals[0]
-    for v in vals[1:]: out = v*k + out*(1-k)
-    return out
+def ema_pair(vals, n):
+    """一次遍历同时得 EMA(全序列) 与 EMA(去掉最后一根)。"""
+    k = 2/(n+1); out = prev = vals[0]
+    for v in vals[1:]:
+        prev = out; out = v*k + out*(1-k)
+    return out, prev
 
 def analyze(sym):
     """一根 4h K 线序列算：八线/挤压/BB/RVOL/Fib/成本位。"""
     try:
-        rows = bn_get("/fapi/v1/klines", {"symbol": sym, "interval": "4h", "limit": "260"})
+        rows = bn_get("/fapi/v1/klines", {"symbol": sym, "interval": "4h", "limit": "220"})
         closes = [float(r[4]) for r in rows]
         highs = [float(r[2]) for r in rows]; lows = [float(r[3]) for r in rows]
-        vols = [float(r[5]) for r in rows]; qvols = [float(r[7]) for r in rows]
+        vols = [float(r[5]) for r in rows]
         if len(closes) < 210: return None
-        def lines(cs):
-            return [sum(cs[-n:])/n for n in (20,60,200)] + \
-                   [ema_last(cs, n) for n in (9,20,60,122,200)]
-        cur, prev = lines(closes), lines(closes[:-1])
+        cur, prev = [], []
+        for n in (20, 60, 200):
+            cur.append(sum(closes[-n:])/n); prev.append(sum(closes[-n-1:-1])/n)
+        for n in (9, 20, 60, 122, 200):
+            c, p = ema_pair(closes, n); cur.append(c); prev.append(p)
         price, pprice = closes[-1], closes[-2]
         spread = (max(cur)-min(cur))/price*100
         state = None
         if price > max(cur) and pprice <= max(prev): state = "向上穿越"
         elif price < min(cur) and pprice >= min(prev): state = "向下穿越"
         elif spread < 2.0: state = "粘合中"
-        # BB 带宽分位（已收盘）
-        cs = closes[:-1]; widths = []
-        for i in range(19, len(cs)):
-            w = cs[i-19:i+1]; m = sum(w)/20
-            widths.append(4*statistics.pstdev(w)/m*100 if m else 0)
-        bb_pct = bisect.bisect_left(sorted(widths[-120:]), widths[-1])/min(120,len(widths))*100
+        # BB 带宽分位（已收盘）：滚动和/平方和 O(n)，只算最近 120 个带宽
+        cs = closes[:-1]
+        start = max(19, len(cs)-120)
+        s = sum(cs[start-19:start+1]); sq = sum(v*v for v in cs[start-19:start+1])
+        widths = []
+        for i in range(start, len(cs)):
+            if i > start:
+                old = cs[i-20]; s += cs[i]-old; sq += cs[i]*cs[i]-old*old
+            m = s/20; var = max(0.0, sq/20-m*m)
+            widths.append(4*math.sqrt(var)/m*100 if m else 0)
+        bb_pct = bisect.bisect_left(sorted(widths), widths[-1])/len(widths)*100
         bb_exp = widths[-1] > widths[-2]
         # RVOL 4h 已收盘
         avgv = sum(vols[-22:-2])/20
@@ -75,12 +96,11 @@ def analyze(sym):
             fib = {"pos": round(pos,1), "d618": round(dist618,1),
                    "lvl618": lo+rng*0.382}
         # 成本位：30天 VWAP（180根4h）+ MA200 距离
-        n = min(180, len(closes))
-        pv = sum(((highs[-n:][i]+lows[-n:][i]+closes[-n:][i])/3)*vols[-n:][i]
-                 for i in range(n))
-        vv = sum(vols[-n:])
+        pv = vv = 0.0
+        for h, l, c, v in zip(highs[-180:], lows[-180:], closes[-180:], vols[-180:]):
+            pv += (h+l+c)/3*v; vv += v
         vwap = pv/vv if vv else None
-        ma200 = sum(closes[-200:])/200
+        ma200 = cur[2]
         return {"sym": disp(sym), "raw": sym, "price": price,
                 "spread": round(spread,2), "state": state,
                 "bb_pct": round(bb_pct,1), "bb_exp": bb_exp,
@@ -141,10 +161,13 @@ def gold():
         return None
 
 def build():
-    info = bn_get("/fapi/v1/exchangeInfo")
-    perps = {s["symbol"] for s in info["symbols"]
-             if s.get("contractType")=="PERPETUAL" and s.get("status")=="TRADING"
-             and s.get("marginAsset")=="USDT"}
+    if PERPS["set"] is None or time.time()-PERPS["ts"] > 86400:
+        info = bn_get("/fapi/v1/exchangeInfo")
+        PERPS["set"] = {s["symbol"] for s in info["symbols"]
+                 if s.get("contractType")=="PERPETUAL" and s.get("status")=="TRADING"
+                 and s.get("marginAsset")=="USDT"}
+        PERPS["ts"] = time.time()
+    perps = PERPS["set"]
     ticks = []
     for t in bn_get("/fapi/v1/ticker/24hr"):
         s = t.get("symbol","")
@@ -167,16 +190,17 @@ def build():
     fund_hi = sorted(ticks, key=lambda x: x["funding"], reverse=True)[:15]
     fund_lo = sorted(ticks, key=lambda x: x["funding"])[:15]
     pool_raw = []
-    for src in (sorted(ticks, key=lambda x: x["vol"], reverse=True)[:80],
-                gainers, losers):
+    for src in (sorted(ticks, key=lambda x: x["vol"], reverse=True)[:50],
+                gainers[:20], losers[:10]):
         for t in src:
             if t["raw"] not in pool_raw: pool_raw.append(t["raw"])
-    pool_raw = pool_raw[:110]
-    with ThreadPoolExecutor(12) as ex:
+    pool_raw = pool_raw[:70]
+    # 低并发 + 全局限速：总请求 ~70+50+40+24 ≈ 184/轮，摊到 ~45s+
+    with ThreadPoolExecutor(3) as ex:
         ana = [r for r in ex.map(analyze, pool_raw) if r]
-        ois = [r for r in ex.map(oi_change, pool_raw[:80]) if r]
-        lss = [r for r in ex.map(ls_ratio, pool_raw[:60]) if r]
-        fpool = list(dict.fromkeys([t["raw"] for t in fund_hi+fund_lo+gainers[:10]]))[:40]
+        ois = [r for r in ex.map(oi_change, pool_raw[:50]) if r]
+        lss = [r for r in ex.map(ls_ratio, pool_raw[:40]) if r]
+        fpool = list(dict.fromkeys([t["raw"] for t in fund_hi+fund_lo+gainers[:10]]))[:24]
         fss = [r for r in ex.map(funding_stats, fpool) if r]
     oi_map = {o["raw"]: o for o in ois}
     ls_map = {o["raw"]: o for o in lss}
@@ -238,15 +262,21 @@ def build():
             "all": clean(sorted(ticks, key=lambda x: x["vol"], reverse=True)[:100])}
 
 def refresh():
+    if not BUILD_LOCK.acquire(blocking=False):
+        return                      # 已有 build 在跑，直接跳过，绝不并发重算
     try:
         d = build()
-        with LOCK: CACHE.update(ts=time.time(), data=d, err=None)
+        body = json.dumps(d).encode()   # 预序列化，请求时零计算
+        with LOCK: CACHE.update(ts=time.time(), data=d, body=body, err=None)
     except Exception as e:
         with LOCK: CACHE["err"] = str(e)
+    finally:
+        BUILD_LOCK.release()
 
 def refresher():
     while True:
-        refresh(); time.sleep(900)
+        refresh()
+        time.sleep(900)             # build 完再等 15 分钟，刷新间隔恒 ≥15min
 
 PAGE = """<!doctype html><html lang=zh><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -280,7 +310,7 @@ const S=['币','sym',0,v=>v],P=['价格','price',0,null,6],CH=['24h%','chg',1],
 const C=[S,P,CH,V,F];
 async function load(){document.getElementById('meta').textContent='刷新中…';
  const d=await(await fetch('/api/data')).json();
- if(d.err&&!d.gainers){document.getElementById('meta').textContent='数据错误: '+d.err;return}
+ if(d.err&&!d.gainers){document.getElementById('meta').textContent='首次抓取中，约1分钟后自动重试…';setTimeout(load,15000);return}
  const g=d.gold?` · 伦敦金 XAU $${fmt(d.gold.price,1)}`:'';
  document.getElementById('meta').textContent=`${d.count} 个永续${g} · 更新 ${new Date(d.ts*1000).toLocaleString()} · 点表头排序`;
  const B=[
@@ -306,9 +336,9 @@ load();setInterval(load,900000);
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/data"):
-            if not CACHE["data"] or time.time()-CACHE["ts"] > 900:
-                refresh()
-            body = json.dumps(CACHE["data"] or {"err": CACHE["err"]}).encode()
+            # 只读缓存，永不在请求路径上 build；过期数据也照常发，后台线程负责刷新
+            body = CACHE["body"] or json.dumps(
+                {"err": CACHE["err"] or "loading"}).encode()
             ct = "application/json"
         elif self.path == "/healthz":
             body, ct = b"ok", "text/plain"
