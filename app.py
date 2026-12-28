@@ -3,8 +3,11 @@
 板块：涨/跌幅、共振强档、八线起爆、挤压候选、RVOL爆量、Fib回踩、
 成本位、OI异动、偷偷加仓、多空比极端、费率极端/分位、黄金XAU、成交额。
 缓存 15 分钟，后台刷新。扫描输出不含止盈参考位。
+另合并信号推送：每轮刷新后顺带两段式质量扫描（八线突破+站稳+OI跟进+
+顺BTC大势+费率不拥挤），合格新币推 TG（TG_TOKEN/TG_CHAT_ID 环境变量）。
 """
-import bisect, json, math, os, threading, time, urllib.parse, urllib.request
+import bisect, json, math, os, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -160,6 +163,523 @@ def gold():
     except Exception:
         return None
 
+# ---- 信号推送（合并自 signal-pusher：两段式质量扫描，宁缺毋滥）----
+# 一段候选：成交额前50，5m/15m 八线粘合后大实体突破全部8线，RVOL>=1.5，时效<=6h。
+# 二段确认全满足才推TG：站稳8线簇外+发散+OI突破以来跟进>=3%
+# （顺BTC下行空单OI有序下降>=-10%也可）+顺BTC大势（逆势需OI>=8%）+费率不拥挤。
+# TG_TOKEN/TG_CHAT_ID 环境变量读，没设则整轮跳过扫描（省CPU）不报错；
+# TG_DRY_RUN=1 时只打印不推。去重：同币+周期+方向 6h 一次。
+SIG_CST = timezone(timedelta(hours=8))
+SIG_RVOL_MIN = 1.5
+SIG_OI_FOLLOW_MIN = 3.0
+SIG_OI_EXPLOSIVE = 8.0
+SIG_OI_SHORT_DECLINE_MAX = -10.0
+SIG_FUNDING_CROWD = 0.0005
+SIG_FUNDING_TRUE_NEG = -0.0001
+SIG_SIGNAL_HOURS = 6
+SIG_DEDUPE_HOURS = 6
+SIG_FAST = ["ema9", "ema20", "ma20"]
+SIG_SLOW = ["ema60", "ma60", "ema122", "ma200", "ema200"]
+SIG_ALL = SIG_FAST + SIG_SLOW
+SIG_BAR_MIN = {"5m": 5, "15m": 15}
+SIG_CFG = {"limit": 300, "squeeze_window": 24, "squeeze_spread": 0.012,
+           "squeeze_slope": 0.008, "body_mult": 1.5, "spread_body_mult": 2.0,
+           "vol_mult": 0, "confirm_bars": 8, "confirm_sep": 0.003,
+           "second_leg_window": 40, "cooldown_bars": 48}
+SIG_UNIVERSE = []      # build() 每轮写入的成交额前50 [(raw, vol)]，扫描复用免重复请求
+SIG_FUNDING = {}       # build() 写入的 {raw: 费率%}，候选查费率复用
+SIG_SENT = {}          # 去重状态 {key: ts}，另落盘 best-effort
+
+def sig_log(*a):
+    print(f"[signal {datetime.now(SIG_CST):%H:%M:%S}]", *a, flush=True)
+
+def sig_fmt_ts(ts_ms):
+    return datetime.fromtimestamp(ts_ms/1000, SIG_CST).strftime("%m-%d %H:%M")
+
+def sig_call(fn, *args, **kwargs):
+    """串行调用 + 418/429 限流退避（bn_get 内已有全局限速）。"""
+    delays = [5, 15, 30]
+    for attempt in range(len(delays)+1):
+        try:
+            return fn(*args, **kwargs)
+        except urllib.error.HTTPError as e:
+            if e.code in (418, 429) and attempt < len(delays):
+                sig_log(f"限流 HTTP {e.code}，等 {delays[attempt]}s 重试")
+                time.sleep(delays[attempt]); continue
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < len(delays):
+                time.sleep(delays[attempt]); continue
+            raise
+
+def sig_fetch_klines(symbol, bar, limit=300, warmup=200):
+    total = min(limit+warmup, 1500)
+    rows = bn_get("/fapi/v1/klines",
+                  {"symbol": symbol, "interval": bar, "limit": str(total)})
+    ks = [{"ts": int(r[0]), "o": float(r[1]), "h": float(r[2]),
+           "l": float(r[3]), "c": float(r[4]), "vol": float(r[5])}
+          for r in rows]
+    ks.sort(key=lambda x: x["ts"])
+    return ks
+
+def sig_oi_history(symbol, period="5m", limit=100):
+    rows = bn_get("/futures/data/openInterestHist",
+                  {"symbol": symbol, "period": period, "limit": str(limit)})
+    out = [{"ts": int(r["timestamp"]), "oi": float(r["sumOpenInterestValue"])}
+           for r in rows]
+    out.sort(key=lambda x: x["ts"])
+    return out
+
+def sig_funding_pct90(symbol):
+    rows = bn_get("/fapi/v1/fundingRate", {"symbol": symbol, "limit": "270"})
+    hist = [float(r["fundingRate"]) for r in rows
+            if r.get("fundingRate") is not None]
+    if len(hist) < 30: return None
+    w = sorted(hist)
+    return bisect.bisect_left(w, hist[-1])/len(w)*100
+
+def sig_sma(vals, n):
+    out, s = [None] * len(vals), 0.0
+    for i, v in enumerate(vals):
+        s += v
+        if i >= n:
+            s -= vals[i - n]
+        if i >= n - 1:
+            out[i] = s / n
+    return out
+
+
+def sig_ema(vals, n):
+    out = [None] * len(vals)
+    k = 2 / (n + 1)
+    e = sum(vals[:n]) / n if len(vals) >= n else None
+    for i, v in enumerate(vals):
+        if e is None:
+            e = v
+        elif i > 0:
+            e = v * k + e * (1 - k)
+        if i >= n - 1:
+            out[i] = e
+    return out
+
+
+def sig_compute_lines(closes):
+    return {
+        "ma20": sig_sma(closes, 20), "ma60": sig_sma(closes, 60),
+        "ma200": sig_sma(closes, 200), "ema9": sig_ema(closes, 9),
+        "ema20": sig_ema(closes, 20), "ema60": sig_ema(closes, 60),
+        "ema122": sig_ema(closes, 122), "ema200": sig_ema(closes, 200),
+    }
+
+
+def sig_spread_at(lines, i, close):
+    vals = [lines[k][i] for k in SIG_ALL]
+    if any(v is None for v in vals) or not close:
+        return None
+    return (max(vals) - min(vals)) / close
+
+
+def sig_tf_factor(bar):
+    return (SIG_BAR_MIN.get(bar, 15) / 15) ** 0.5
+
+
+def sig_detect(klines, bar):
+    """粘合 -> 大实体突破全部 8 线 -> 发散确认；含二次起爆。"""
+    cfg = SIG_CFG
+    n = len(klines)
+    closes = [k["c"] for k in klines]
+    opens = [k["o"] for k in klines]
+    lows = [k["l"] for k in klines]
+    highs = [k["h"] for k in klines]
+    vols = [k["vol"] for k in klines]
+    bodies = [abs(closes[i] - opens[i]) for i in range(n)]
+    lines = sig_compute_lines(closes)
+    W = cfg["squeeze_window"]
+    tff = sig_tf_factor(bar)
+    sq_spread = cfg["squeeze_spread"] * tff
+    csep = cfg["confirm_sep"] * tff
+    events = []
+    last_ign = {"多": -10 ** 9, "空": -10 ** 9}
+
+    def squeezed(i):
+        for j in range(i - W + 1, i + 1):
+            sp = sig_spread_at(lines, j, closes[j])
+            if sp is None or sp >= sq_spread:
+                return False
+        m60 = [lines["ma60"][j] for j in range(i - W + 1, i + 1)]
+        if any(v is None for v in m60):
+            return False
+        return (max(m60) - min(m60)) / closes[i] < cfg["squeeze_slope"]
+
+    def big_candle(i, bullish, mx, mn):
+        b = bodies[i]
+        seg = bodies[max(0, i - 24):i]
+        avg_b = sum(seg) / max(1, len(seg))
+        if b < cfg["body_mult"] * (avg_b or b):
+            return False
+        if b < cfg["spread_body_mult"] * (mx - mn):
+            return False
+        rng = highs[i] - lows[i] or 1e-12
+        if bullish and (closes[i] - lows[i]) / rng < 0.66:
+            return False
+        if not bullish and (highs[i] - closes[i]) / rng < 0.66:
+            return False
+        return True
+
+    def expanded(i, bullish):
+        for j in range(i + 1, min(n, i + 1 + cfg["confirm_bars"])):
+            f = [lines[k][j] for k in SIG_FAST]
+            s = [lines[k][j] for k in SIG_SLOW]
+            if any(v is None for v in f + s):
+                continue
+            px = closes[j] or 1
+            if bullish and min(f) > max(s) and (min(f) - max(s)) / px >= csep:
+                return True, j
+            if not bullish and max(f) < min(s) and (min(s) - max(f)) / px >= csep:
+                return True, j
+        return False, None
+
+    i = max(200, W) + 1
+    while i < n - 1:
+        mv = {k: lines[k][i] for k in SIG_ALL}
+        pmv = {k: lines[k][i - 1] for k in SIG_ALL}
+        if any(v is None for v in mv.values()) or \
+                any(v is None for v in pmv.values()):
+            i += 1
+            continue
+        mx, mn = max(mv.values()), min(mv.values())
+        pmx, pmn = max(pmv.values()), min(pmv.values())
+        direction = None
+        if closes[i - 1] <= pmx and closes[i] > mx:
+            direction = "多"
+        elif closes[i - 1] >= pmn and closes[i] < mn:
+            direction = "空"
+        if direction and squeezed(i - 1) and \
+                big_candle(i, direction == "多", mx, mn) and \
+                i - last_ign[direction] >= cfg["cooldown_bars"]:
+            bullish = direction == "多"
+            ok, cj = expanded(i, bullish)
+            events.append({"ts": klines[i]["ts"], "dir": direction,
+                           "kind": "起爆", "price": closes[i],
+                           "confirmed": ok, "idx": i})
+            last_ign[direction] = i
+            if ok:
+                sec = sig_find_second_leg(i, cj, bullish, klines, lines)
+                if sec:
+                    events.append(sec)
+                    i = sec["idx"] + 1
+                    continue
+        i += 1
+    return events
+
+
+def sig_find_second_leg(i0, cj, bullish, klines, lines):
+    n = len(klines)
+    closes = [k["c"] for k in klines]
+    opens = [k["o"] for k in klines]
+    lows = [k["l"] for k in klines]
+    highs = [k["h"] for k in klines]
+    bodies = [abs(closes[i] - opens[i]) for i in range(n)]
+    end = min(n - 1, i0 + SIG_CFG["second_leg_window"])
+    for j in range(max(cj, i0 + 2), end):
+        f = [lines[k][j] for k in SIG_FAST]
+        s = [lines[k][j] for k in SIG_SLOW]
+        if any(v is None for v in f + s):
+            continue
+        ordered = (min(f) > max(s)) if bullish else (max(f) < min(s))
+        if not ordered:
+            continue
+        short_ma = max(lines["ema9"][j], lines["ema20"][j]) if bullish \
+            else min(lines["ema9"][j], lines["ema20"][j])
+        touched = (lows[j] <= short_ma) if bullish else (highs[j] >= short_ma)
+        intact = (lows[j] > lines["ma60"][j]) if bullish \
+            else (highs[j] < lines["ma60"][j])
+        if not (touched and intact):
+            continue
+        for k in range(j, min(n - 1, j + 6)):
+            if (closes[k] > opens[k]) != bullish:
+                continue
+            seg = bodies[max(0, k - 24):k]
+            avg_b = sum(seg) / max(1, len(seg))
+            if bodies[k] < SIG_CFG["body_mult"] * (avg_b or bodies[k]):
+                continue
+            back = closes[k] > lines["ema9"][k] if bullish \
+                else closes[k] < lines["ema9"][k]
+            new_ext = (highs[k] > max(highs[i0:k])) if bullish \
+                else (lows[k] < min(lows[i0:k]))
+            if back and new_ext:
+                return {"ts": klines[k]["ts"], "dir": "多" if bullish else "空",
+                        "kind": "二次起爆", "price": closes[k],
+                        "confirmed": True, "idx": k}
+    return None
+
+def sig_rvol_at(klines, idx, n=20):
+    if idx < n:
+        return None
+    avg = sum(k["vol"] for k in klines[idx - n:idx]) / n
+    return klines[idx]["vol"] / avg if avg else None
+
+
+def sig_cluster(lines, idx):
+    vals = [lines[k][idx] for k in SIG_ALL]
+    if any(v is None for v in vals):
+        return None
+    return min(vals), max(vals)
+
+
+def sig_standing(klines, lines, ev_idx, direction):
+    latest = len(klines) - 2
+    if latest <= ev_idx:
+        return False, latest, None
+    bullish = direction == "多"
+    for j in range(ev_idx + 1, latest + 1):
+        cl = sig_cluster(lines, j)
+        if cl is None:
+            continue
+        lo, hi = cl
+        if bullish and klines[j]["c"] < lo:
+            return False, latest, lo
+        if not bullish and klines[j]["c"] > hi:
+            return False, latest, hi
+    cl = sig_cluster(lines, latest)
+    if cl is None:
+        return False, latest, None
+    lo, hi = cl
+    close = klines[latest]["c"]
+    if bullish:
+        return close > hi, latest, lo
+    return close < lo, latest, hi
+
+
+def sig_diverged_now(lines, idx, direction, bar):
+    f = [lines[k][idx] for k in SIG_FAST]
+    s = [lines[k][idx] for k in SIG_SLOW]
+    if any(v is None for v in f + s):
+        return False
+    csep = SIG_CFG["confirm_sep"] * sig_tf_factor(bar)
+    if direction == "多":
+        return min(f) > max(s) and (min(f) - max(s)) / max(s) >= csep
+    return max(f) < min(s) and (min(s) - max(f)) / min(s) >= csep
+
+
+def sig_btc_trend():
+    """BTC 15m 大势：收盘 vs MA60 + MA60 斜率。返回 '多'/'空'/'震荡'。"""
+    ks = sig_call(sig_fetch_klines, "BTCUSDT", "15m", 120, warmup=200)
+    closes = [k["c"] for k in ks]
+    lines = sig_compute_lines(closes)
+    i = len(ks) - 2
+    ma60, ma60_prev = lines["ma60"][i], lines["ma60"][i - 4]
+    if ma60 is None or ma60_prev is None:
+        return "震荡"
+    if closes[i] > ma60 and ma60 > ma60_prev:
+        return "多"
+    if closes[i] < ma60 and ma60 < ma60_prev:
+        return "空"
+    return "震荡"
+
+
+def sig_oi_follow(symbol, ev_ts):
+    """(突破以来 OI%, 当前 OI 1h%)，失败返回 (None, None)。"""
+    rows = sig_call(sig_oi_history, symbol, "5m", 100)
+    if len(rows) < 13:
+        return None, None
+    oi_1h = (rows[-1]["oi"] / rows[-13]["oi"] - 1) * 100 \
+        if rows[-13]["oi"] else None
+    near = [r for r in rows if r["ts"] >= ev_ts]
+    oi_since = None
+    if near and near[0]["oi"]:
+        oi_since = (rows[-1]["oi"] / near[0]["oi"] - 1) * 100
+    return oi_since, oi_1h
+
+
+def sig_funding_crowded(symbol, direction, rate):
+    if direction == "多" and rate >= SIG_FUNDING_CROWD:
+        return True
+    if direction == "空" and rate <= -SIG_FUNDING_CROWD:
+        return True
+    try:
+        pct = sig_call(sig_funding_pct90, symbol)
+    except Exception:
+        pct = None
+    if pct is None:
+        return False
+    if direction == "多" and pct >= 90 and rate > 0:
+        return True
+    if direction == "空" and pct <= 10 and rate < SIG_FUNDING_TRUE_NEG:
+        return True
+    return False
+
+def sig_send_tg(token, chat_id, text):
+    data = json.dumps({"chat_id": chat_id, "text": text}).encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r).get("ok", False)
+
+
+def sig_format_signal(p):
+    oi_1h = "n/a" if p["oi_1h"] is None else f"{p['oi_1h']:+.2f}%"
+    return (
+        f"八线共振 {disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
+        f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
+        f"现价 {p['price']:.6g}\n"
+        f"量比 {p['rvol']:.2f}x | OI突破以来 {p['oi_since']:+.2f}% "
+        f"(1h {oi_1h}) | 费率 {p['funding']:+.3%}\n"
+        f"BTC大势 {p['trend']}{'（逆势，OI爆发级）' if p['counter'] else ''}\n"
+        f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
+    )
+
+def sig_universe(topn):
+    """优先复用 build() 本轮的成交额前50；没有（独立干跑）才自己拉。"""
+    if SIG_UNIVERSE:
+        return [s for s, _ in SIG_UNIVERSE[:topn]]
+    if PERPS["set"] is None:
+        info = sig_call(bn_get, "/fapi/v1/exchangeInfo")
+        PERPS["set"] = {s["symbol"] for s in info["symbols"]
+                        if s.get("contractType") == "PERPETUAL"
+                        and s.get("status") == "TRADING"
+                        and s.get("marginAsset") == "USDT"}
+        PERPS["ts"] = time.time()
+    out = []
+    for t in sig_call(bn_get, "/fapi/v1/ticker/24hr"):
+        s = t.get("symbol", "")
+        if s not in PERPS["set"] or s[:-4] in EXCLUDE: continue
+        try: vol = float(t["quoteVolume"])
+        except (KeyError, ValueError, TypeError): continue
+        if vol >= 10_000_000: out.append((s, vol))
+    out.sort(key=lambda x: x[1], reverse=True)
+    return [s for s, _ in out[:topn]]
+
+def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
+    trend = sig_btc_trend()
+    universe = sig_universe(topn)
+    sig_log(f"母集前{len(universe)} | 5m/15m | 时效<={hours}h | BTC大势:{trend}")
+    funnel = {"events": 0, "rvol": 0, "standing": 0, "oi": 0, "passed": 0}
+    passed, oi_cache, funding_cache = [], {}, {}
+    for bar in ("5m", "15m"):
+        for symbol in universe:            # 串行，不加并发
+            try:
+                klines = sig_call(sig_fetch_klines, symbol, bar,
+                                  SIG_CFG["limit"], warmup=200)
+            except Exception as e:
+                sig_log(f"跳过 {disp(symbol)} {bar}: {e}"); continue
+            if len(klines) < 260: continue
+            closes = [k["c"] for k in klines]
+            lines = sig_compute_lines(closes)
+            cutoff = klines[-1]["ts"] - hours*3600_000
+            for e in sig_detect(klines, bar):
+                if e["ts"] < cutoff: continue
+                funnel["events"] += 1
+                idx = e["idx"]
+                rv = sig_rvol_at(klines, idx)
+                if rv is None or rv < SIG_RVOL_MIN: continue
+                funnel["rvol"] += 1
+                ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
+                if not ok: continue
+                if not (e["confirmed"] or
+                        sig_diverged_now(lines, latest, e["dir"], bar)):
+                    continue
+                funnel["standing"] += 1
+                if symbol not in oi_cache:
+                    try: oi_cache[symbol] = sig_oi_follow(symbol, e["ts"])
+                    except Exception as ex:
+                        oi_cache[symbol] = (None, None)
+                        sig_log(f"OI失败 {disp(symbol)}: {ex}")
+                oi_since, oi_1h = oi_cache[symbol]
+                if oi_since is None: continue
+                counter = trend not in ("震荡", e["dir"])
+                if counter:
+                    if oi_since < SIG_OI_EXPLOSIVE: continue
+                elif e["dir"] == "空" and trend == "空":
+                    if oi_since < SIG_OI_SHORT_DECLINE_MAX: continue
+                elif oi_since < SIG_OI_FOLLOW_MIN: continue
+                funnel["oi"] += 1
+                if symbol not in funding_cache:
+                    pct = SIG_FUNDING.get(symbol)   # 复用 build 本轮费率(%)
+                    if pct is not None:
+                        funding_cache[symbol] = pct/100
+                    else:
+                        try:
+                            d = sig_call(bn_get, "/fapi/v1/premiumIndex",
+                                         {"symbol": symbol})
+                            funding_cache[symbol] = float(d["lastFundingRate"])
+                        except Exception:
+                            funding_cache[symbol] = None
+                rate = funding_cache[symbol]
+                if rate is None or sig_funding_crowded(symbol, e["dir"], rate):
+                    continue
+                funnel["passed"] += 1
+                passed.append({
+                    "symbol": symbol, "bar": bar, "dir": e["dir"],
+                    "kind": e["kind"], "ts": e["ts"],
+                    "break_price": e["price"], "price": klines[latest]["c"],
+                    "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
+                    "funding": rate, "inval": inval, "trend": trend,
+                    "counter": counter})
+    sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
+            f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
+            f"费率合格{funnel['passed']}")
+    passed.sort(key=lambda x: x["ts"], reverse=True)
+    return passed
+
+def _sig_state_path():
+    return os.environ.get("SIGNAL_STATE_FILE", "signal_state.json")
+
+def _sig_load_state():
+    try:
+        with open(_sig_state_path(), encoding="utf-8") as f:
+            for k, v in json.load(f).items():
+                SIG_SENT.setdefault(k, v)
+    except Exception:
+        pass                                # 落盘不可用就只用内存去重
+
+def _sig_save_state():
+    try:
+        tmp = _sig_state_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(SIG_SENT, f)
+        os.replace(tmp, _sig_state_path())
+    except Exception:
+        pass
+
+def signal_scan_and_push(topn=None, dry_run=False):
+    """雷达每轮刷新后顺带扫一次；没设 TG 环境变量直接跳过不报错。"""
+    token = os.environ.get("TG_TOKEN", "")
+    chat_id = os.environ.get("TG_CHAT_ID", "")
+    dry_run = dry_run or os.environ.get("TG_DRY_RUN") == "1"
+    if not dry_run and (not token or not chat_id):
+        sig_log("未设 TG_TOKEN/TG_CHAT_ID，跳过信号扫描")
+        return 0
+    if topn is None:
+        topn = int(os.environ.get("SIGNAL_TOP_N", "50"))
+    passed = sig_scan(topn=topn)
+    if not passed:
+        sig_log("无合格信号，不推。"); return 0
+    _sig_load_state()
+    now = time.time()
+    for k in [k for k, v in SIG_SENT.items()
+              if now-v >= SIG_DEDUPE_HOURS*3600]:
+        del SIG_SENT[k]
+    sent = 0
+    for p in passed:
+        key = f"{p['symbol']}|{p['bar']}|{p['dir']}"
+        msg = sig_format_signal(p)
+        if key in SIG_SENT:
+            sig_log(f"去重跳过 {key}"); continue
+        if dry_run:
+            sig_log(f"[dry-run] 会推:\n{msg}"); continue
+        try:
+            if sig_send_tg(token, chat_id, msg):
+                SIG_SENT[key] = now; sent += 1; sig_log(f"已推 {key}")
+            else:
+                sig_log(f"TG 返回非 ok {key}")
+        except Exception as e:
+            sig_log(f"TG 推送失败 {key}: {e}")
+    if not dry_run and sent:
+        _sig_save_state()
+    return sent
+
 def build():
     if PERPS["set"] is None or time.time()-PERPS["ts"] > 86400:
         info = bn_get("/fapi/v1/exchangeInfo")
@@ -184,6 +704,10 @@ def build():
             funding[p["symbol"]] = float(p["lastFundingRate"])*100
     except Exception: pass
     for t in ticks: t["funding"] = round(funding.get(t["raw"], 0), 4)
+    SIG_UNIVERSE[:] = [(t["raw"], t["vol"]) for t in
+                       sorted(ticks, key=lambda x: x["vol"], reverse=True)
+                       if t["vol"] >= 10_000_000][:50]
+    SIG_FUNDING.clear(); SIG_FUNDING.update(funding)
     by_raw = {t["raw"]: t for t in ticks}
     gainers = sorted(ticks, key=lambda x: x["chg"], reverse=True)[:30]
     losers = sorted(ticks, key=lambda x: x["chg"])[:15]
@@ -268,6 +792,8 @@ def refresh():
         d = build()
         body = json.dumps(d).encode()   # 预序列化，请求时零计算
         with LOCK: CACHE.update(ts=time.time(), data=d, body=body, err=None)
+        try: signal_scan_and_push()     # 顺带扫推，串行低CPU，失败不影响页面
+        except Exception as e: sig_log(f"信号扫描失败: {e}")
     except Exception as e:
         with LOCK: CACHE["err"] = str(e)
     finally:
@@ -281,15 +807,16 @@ def refresher():
 PAGE = """<!doctype html><html lang=zh><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>币安雷达</title><style>
-body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;max-width:1600px;margin:0 auto;padding:12px}
-h1{font-size:20px}h2{font-size:16px;margin:20px 0 8px;color:#f0b90b}
-table{width:100%;border-collapse:collapse;font-size:13px}
+body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0 auto;padding:16px;max-width:1600px}
+h1{font-size:22px}h2{font-size:17px;margin:24px 0 10px;color:#f0b90b}
+table{width:100%;border-collapse:collapse;font-size:14px}
+@media(min-width:1100px){#app{display:grid;grid-template-columns:1fr 1fr;gap:0 28px;align-items:start}table{font-size:13px}}
 th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #222;white-space:nowrap}
 th{cursor:pointer;color:#9aa4b2}td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:#0b0e14}
 .wrap{overflow-x:auto}.up{color:#16c784}.dn{color:#ea3943}#meta{color:#9aa4b2;font-size:12px}
 button{background:#f0b90b;border:0;padding:8px 14px;border-radius:8px;font-weight:600}
 nav a{color:#f0b90b;margin-right:10px;font-size:13px;line-height:2}
-@media(min-width:1100px){#app{display:grid;grid-template-columns:1fr 1fr;gap:0 28px}}</style></head><body><h1>币安雷达</h1><div id=meta>加载中…</div>
+</style></head><body><h1>币安雷达</h1><div id=meta>加载中…</div>
 <nav id=nav></nav><button onclick="load()">刷新</button><div id=app></div>
 <script>
 const fmt=(v,d=2)=>v==null?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
@@ -351,6 +878,9 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
+    if "--signal-once" in sys.argv:     # 干跑一轮信号扫描后退出，不起服务
+        signal_scan_and_push(dry_run="--dry-run" in sys.argv)
+        sys.exit(0)
     threading.Thread(target=refresher, daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     print(f"market-radar on :{port}", flush=True)
