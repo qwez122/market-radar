@@ -281,7 +281,7 @@ def refresher():
 PAGE = """<!doctype html><html lang=zh><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>币安雷达</title><style>
-body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:12px}
+body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;max-width:1600px;margin:0 auto;padding:12px}
 h1{font-size:20px}h2{font-size:16px;margin:20px 0 8px;color:#f0b90b}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #222;white-space:nowrap}
@@ -289,7 +289,7 @@ th{cursor:pointer;color:#9aa4b2}td:first-child,th:first-child{text-align:left;po
 .wrap{overflow-x:auto}.up{color:#16c784}.dn{color:#ea3943}#meta{color:#9aa4b2;font-size:12px}
 button{background:#f0b90b;border:0;padding:8px 14px;border-radius:8px;font-weight:600}
 nav a{color:#f0b90b;margin-right:10px;font-size:13px;line-height:2}
-</style></head><body><h1>币安雷达</h1><div id=meta>加载中…</div>
+@media(min-width:1100px){#app{display:grid;grid-template-columns:1fr 1fr;gap:0 28px}}</style></head><body><h1>币安雷达</h1><div id=meta>加载中…</div>
 <nav id=nav></nav><button onclick="load()">刷新</button><div id=app></div>
 <script>
 const fmt=(v,d=2)=>v==null?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
