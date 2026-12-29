@@ -807,56 +807,134 @@ def refresher():
 PAGE = """<!doctype html><html lang=zh><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>币安雷达</title><style>
-body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0 auto;padding:16px;max-width:1600px}
-h1{font-size:22px}h2{font-size:17px;margin:24px 0 10px;color:#f0b90b}
-table{width:100%;border-collapse:collapse;font-size:14px}
-@media(min-width:1100px){#app{display:grid;grid-template-columns:1fr 1fr;gap:0 28px;align-items:start}table{font-size:13px}}
-th,td{padding:6px 8px;text-align:right;border-bottom:1px solid #222;white-space:nowrap}
-th{cursor:pointer;color:#9aa4b2}td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:#0b0e14}
-.wrap{overflow-x:auto}.up{color:#16c784}.dn{color:#ea3943}#meta{color:#9aa4b2;font-size:12px}
-button{background:#f0b90b;border:0;padding:8px 14px;border-radius:8px;font-weight:600}
-nav a{color:#f0b90b;margin-right:10px;font-size:13px;line-height:2}
-</style></head><body><h1>币安雷达</h1><div id=meta>加载中…</div>
-<nav id=nav></nav><button onclick="load()">刷新</button><div id=app></div>
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{background:#0b0e11;color:#eaecef;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;font-size:13px}
+a{color:inherit;text-decoration:none}
+.top{position:sticky;top:0;z-index:20;background:rgba(11,14,17,.96);border-bottom:1px solid #2b3139;backdrop-filter:blur(6px)}
+.top-in{max-width:1440px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{font-size:20px;font-weight:800;letter-spacing:.5px}.brand b{color:#f0b90b}.brand span{color:#fff}
+.brand small{display:block;font-size:11px;font-weight:400;color:#848e9c;letter-spacing:0}
+.meta{margin-left:auto;color:#848e9c;font-size:12px;text-align:right;line-height:1.6}
+.meta b{color:#eaecef;font-weight:600}
+button{background:#f0b90b;color:#1e2329;border:0;padding:7px 16px;border-radius:6px;font-weight:700;cursor:pointer;font-size:13px}
+button:hover{background:#f8d33a}
+main{max-width:1440px;margin:0 auto;padding:14px 16px 40px}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:4px 0 12px}
+.kpi{background:#161a1e;border:1px solid #2b3139;border-radius:8px;padding:10px 12px;min-width:0}
+.kpi .k{color:#848e9c;font-size:11px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .s{color:#848e9c;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.summary{background:#161a1e;border:1px solid #2b3139;border-left:3px solid #3b82f6;border-radius:6px;padding:10px 14px;line-height:1.7;color:#c7ccd4;margin-bottom:12px}
+.summary b{color:#fff}
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+#q{background:#161a1e;border:1px solid #2b3139;color:#eaecef;border-radius:6px;padding:7px 12px;font-size:13px;width:220px;max-width:100%;outline:none}
+#q:focus{border-color:#f0b90b}
+nav{display:flex;gap:6px;flex-wrap:wrap}
+nav a{background:#1e2329;border:1px solid #2b3139;color:#c7ccd4;border-radius:999px;padding:4px 11px;font-size:12px;line-height:1.5}
+nav a:hover{border-color:#f0b90b;color:#f0b90b}
+nav a i{font-style:normal;color:#f0b90b;margin-left:4px;font-variant-numeric:tabular-nums}
+section{background:#12161c;border:1px solid #232a31;border-radius:8px;margin:12px 0;overflow:hidden;scroll-margin-top:76px}
+.sec-h{padding:10px 14px 8px;border-bottom:1px solid #232a31}
+.sec-h h2{font-size:15px;margin:0;color:#fff}.sec-h h2 i{font-style:normal;color:#f0b90b;font-size:12px;margin-left:6px}
+.sec-h p{margin:3px 0 0;color:#848e9c;font-size:12px;line-height:1.5}
+.wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:5px 10px;text-align:right;border-bottom:1px solid #1c222a;white-space:nowrap}
+tbody tr:hover{background:#171d24}
+th{cursor:pointer;color:#848e9c;font-weight:500;background:#141a20;user-select:none}
+th:hover{color:#f0b90b}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:#12161c;font-weight:600;color:#fff;z-index:1}
+th:first-child{background:#141a20;z-index:2}
+tbody tr:hover td:first-child{background:#171d24}
+.up{color:#0ecb81}.dn{color:#f6465d}.yl{color:#f0b90b}
+.empty{padding:18px 14px;color:#5e6673;font-size:12.5px;text-align:center}
+.foot{color:#5e6673;font-size:11.5px;line-height:1.7;margin-top:16px}
+@media(max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}.kpi:last-child{grid-column:span 2}
+ .meta{margin-left:0;text-align:left}.brand{font-size:18px}main{padding:10px 8px 32px}.top-in{padding:8px 10px}}
+</style></head><body>
+<header class=top><div class=top-in>
+ <div class=brand><b>币安</b><span>雷达</span><small>USDT 永续 · 八线 / OI / 费率</small></div>
+ <div class=meta id=meta>加载中…</div>
+ <button onclick="load()">刷新</button>
+</div></header>
+<main>
+ <div class=kpis id=kpis></div>
+ <div class=summary id=summary>正在读取缓存数据…</div>
+ <div class=tools><input id=q type=search placeholder="搜索币种，如 BTC / PEPE" oninput="filterRows()">
+ <nav id=nav></nav></div>
+ <div id=app></div>
+ <div class=foot>口径：币安 USDT 永续公开行情，成交额 ≥ $2M 入池；八线 = MA(20,60,200)+EMA(9,20,60,122,200)，4h 计算。数据每 15 分钟后台刷新，页面只读缓存。点表头排序，搜索框过滤当前页所有表格。本页只做筛选提示，不含止盈参考位，不构成交易建议。</div>
+</main>
 <script>
-const fmt=(v,d=2)=>v==null?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
+const fmt=(v,d=2)=>v==null||isNaN(v)?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
 const cls=v=>v>0?'up':v<0?'dn':'';
-function table(id,title,rows,cols){if(!rows||!rows.length)return'';
- let h=`<h2 id="${id}">${title}</h2><div class=wrap><table><thead><tr>`+
- cols.map((c,i)=>`<th onclick="sortT(this,${i})">${c[0]}</th>`).join('')+'</tr></thead><tbody>';
- for(const r of rows)h+='<tr>'+cols.map(c=>{let v=r[c[1]];
-   return `<td class="${c[2]?cls(v):''}">${c[3]?c[3](v):fmt(v,c[4]??2)}</td>`}).join('')+'</tr>';
+const pct=v=>v==null?'—':(v>0?'+':'')+fmt(v,2)+'%';
+function table(rows,cols){
+ if(!rows||!rows.length)return '<div class=empty>本轮暂无符合条件的币种</div>';
+ let h='<div class=wrap><table><thead><tr>'+
+  cols.map((c,i)=>`<th onclick="sortT(this,${i})">${c[0]} ⇅</th>`).join('')+'</tr></thead><tbody>';
+ for(const r of rows)h+='<tr data-sym="'+(r.sym||'')+'">'+cols.map(c=>{let v=r[c[1]];
+   return `<td class="${c[2]?cls(v):''}">${c[3]?c[3](v,r):fmt(v,c[4]??2)}</td>`}).join('')+'</tr>';
  return h+'</tbody></table></div>'}
 function sortT(th,i){const tb=th.closest('table').tBodies[0];
  const rows=[...tb.rows];const dir=th.dataset.d=th.dataset.d=='1'?-1:1;
- rows.sort((a,b)=>{let x=a.cells[i].innerText.replace(/[^0-9.\\-]/g,''),y=b.cells[i].innerText.replace(/[^0-9.\\-]/g,'');
-  return (parseFloat(x)-parseFloat(y)||a.cells[i].innerText.localeCompare(b.cells[i].innerText))*dir});
+ rows.sort((a,b)=>{let x=parseFloat(a.cells[i].innerText.replace(/[^0-9.\\-]/g,'')),
+  y=parseFloat(b.cells[i].innerText.replace(/[^0-9.\\-]/g,''));
+  if(isNaN(x)&&isNaN(y))return a.cells[i].innerText.localeCompare(b.cells[i].innerText)*dir;
+  if(isNaN(x))return 1;if(isNaN(y))return -1;return (x-y)*dir});
  rows.forEach(r=>tb.appendChild(r))}
-const S=['币','sym',0,v=>v],P=['价格','price',0,null,6],CH=['24h%','chg',1],
+function filterRows(){const q=document.getElementById('q').value.trim().toUpperCase();
+ document.querySelectorAll('#app tbody tr').forEach(tr=>{
+  tr.style.display=!q||(tr.dataset.sym||'').toUpperCase().includes(q)?'':'none'})}
+const S=['币','sym',0,v=>v],P=['价格','price',0,null,6],CH=['24h%','chg',1,v=>pct(v)],
  V=['成交额$M','vol',0,v=>fmt(v/1e6,1)],F=['费率%','funding',1,null,4];
 const C=[S,P,CH,V,F];
-async function load(){document.getElementById('meta').textContent='刷新中…';
- const d=await(await fetch('/api/data')).json();
- if(d.err&&!d.gainers){document.getElementById('meta').textContent='首次抓取中，约1分钟后自动重试…';setTimeout(load,15000);return}
- const g=d.gold?` · 伦敦金 XAU $${fmt(d.gold.price,1)}`:'';
- document.getElementById('meta').textContent=`${d.count} 个永续${g} · 更新 ${new Date(d.ts*1000).toLocaleString()} · 点表头排序`;
+async function load(){
+ let d;try{d=await(await fetch('/api/data')).json()}catch(e){
+  document.getElementById('summary').textContent='数据读取失败，稍后点刷新重试。';return}
+ if(d.err&&!d.gainers){document.getElementById('meta').textContent='首次抓取中…';
+  document.getElementById('summary').textContent='首次抓取公开行情约需 1 分钟，页面会自动重试。';
+  setTimeout(load,15000);return}
+ const all=d.all||[],up=all.filter(t=>t.chg>0).length;
+ const btc=all.find(t=>t.sym=='BTC')||(d.gainers||[]).find(t=>t.sym=='BTC');
+ const top=(d.resonance||[])[0];
+ document.getElementById('meta').innerHTML=
+  `更新 <b>${new Date(d.ts*1000).toLocaleString()}</b><br>覆盖 <b>${d.count}</b> 个永续 · 15 分钟刷新`;
+ const kpi=(k,v,s,c)=>`<div class=kpi><div class=k>${k}</div><div class="v ${c||''}">${v}</div><div class=s>${s}</div></div>`;
+ document.getElementById('kpis').innerHTML=
+  kpi('覆盖永续',d.count,'成交额 ≥ $2M 入池')+
+  kpi('成交额Top100 上涨',up+' / '+all.length,'24h 涨跌家数比',up>=all.length/2?'up':'dn')+
+  kpi('共振强档',(d.resonance||[]).length+' 个',top?('居首 '+top.sym+' · '+top.score+' 分'):'暂无多信号叠加','yl')+
+  kpi('挤压候选',(d.squeeze||[]).length+' 个','BB 压缩 / 八线粘合')+
+  kpi('伦敦金 XAU',d.gold?'$'+fmt(d.gold.price,1):'—',btc?('BTC $'+fmt(btc.price,0)+' · '+pct(btc.chg)):'BTC —');
+ document.getElementById('summary').innerHTML=
+  `<b>市场摘要</b>　Top100 中 <b>${up}</b> 个上涨`+
+  (btc?`，BTC 24h <b class="${cls(btc.chg)}">${pct(btc.chg)}</b>`:'')+
+  `；共振强档 <b>${(d.resonance||[]).length}</b> 个`+
+  (top?`（居首 ${top.sym}，${top.tags||''}）`:'')+
+  `，偷偷加仓 <b>${(d.stealth||[]).length}</b> 个，八线起爆候选 <b>${(d.ignition||[]).length}</b> 个。`+
+  `先看共振与偷偷加仓，再用挤压/RVOL 等方向确认，费率与多空比极端只作拥挤度参考。`;
  const B=[
-  ['res','共振强档（多信号叠加）',d.resonance,[S,['分','score'],CH,['OI24h%','oi24h',1],['RVOL','rvol'],F,['信号','tags',0,v=>v]]],
-  ['gain','涨幅榜',d.gainers,C],['lose','跌幅榜',d.losers,C],
-  ['ign','八线起爆候选（4h）',d.ignition,[S,P,['八线极差%','spread'],['状态','state',0,v=>v],CH]],
-  ['sq','挤压候选（BB压缩/粘合）',d.squeeze,[S,P,['BB分位%','bb_pct'],['扩张','bb_exp',0,v=>v?'是':'否'],['八线极差%','spread'],CH]],
-  ['rv','RVOL爆量（4h）',d.rvol,[S,P,['RVOL','rvol'],CH,V]],
-  ['fib','Fib回踩（近61.8%位）',d.fib,[S,P,['61.8%位','fib618',0,null,6],['波段位置%','fib_pos'],CH]],
-  ['cost','成本位附近（30天VWAP±3%）',d.cost,[S,P,['VWAP','vwap',0,null,6],['距VWAP%','vwap_dist',1],['距MA200%','ma200_dist',1],CH]],
-  ['oi','OI异动（24h）',d.oi,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 1h%','oi1h',1],['OI 6h%','oi6h',1],['OI 24h%','oi24h',1],CH]],
-  ['st','偷偷加仓（OI涨价不动）',d.stealth,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 24h%','oi24h',1],CH]],
-  ['ls','多空比极端（全网多头%）',d.ls,[S,['多头%','long_pct'],CH]],
-  ['fp','费率90天分位（高=多头拥挤）',d.fund_pct,[S,F,['分位%','pct90'],['24h斜率','slope24',1,null,4],CH]],
-  ['fh','资金费率最高',d.fund_hi,C],['fl','资金费率最低',d.fund_lo,C],
-  ['all','成交额Top100',d.all,C]];
- document.getElementById('nav').innerHTML=B.filter(b=>b[2]&&b[2].length)
-  .map(b=>`<a href="#${b[0]}">${b[1].split('（')[0]}</a>`).join('');
- document.getElementById('app').innerHTML=B.map(b=>table(b[0],b[1],b[2],b[3])).join('')}
+  ['res','共振强档','多信号叠加打分 ≥3：涨幅 / OI增 / 爆量 / 八线穿越 / 压缩扩张 / 空头拥挤 / 负费率',d.resonance,[S,['分','score'],CH,['OI24h%','oi24h',1,v=>pct(v)],['RVOL','rvol'],F,['信号','tags',0,v=>v||'—']]],
+  ['gain','涨幅榜','24h 涨幅前 30，追高前先看费率与 OI 是否跟进',d.gainers,C],
+  ['lose','跌幅榜','24h 跌幅前 15',d.losers,C],
+  ['ign','八线起爆候选（4h）','价格穿越全部 8 线或八线极差 <2% 粘合中，按极差升序',d.ignition,[S,P,['八线极差%','spread'],['状态','state',0,v=>v||'—'],CH]],
+  ['sq','挤压候选','4h 布林带宽分位 ≤25% 或八线粘合，只提示波动将放大、不定方向',d.squeeze,[S,P,['BB分位%','bb_pct'],['扩张','bb_exp',0,v=>v?'是':'否'],['八线极差%','spread'],CH]],
+  ['rv','RVOL 爆量（4h）','已收盘 4h 量 / 前 20 根均量 ≥1.5，低量基数币会虚高、打折看',d.rvol,[S,P,['RVOL','rvol'],CH,V]],
+  ['fib','Fib 回踩','近波段回踩 61.8% 位附近（位置差 ≤8），且 24h 未大跌',d.fib,[S,P,['61.8%位','fib618',0,null,6],['波段位置%','fib_pos'],CH]],
+  ['cost','成本位附近','现价距 30 天 VWAP ±3% 内，附距 MA200 距离',d.cost,[S,P,['VWAP','vwap',0,null,6],['距VWAP%','vwap_dist',1,v=>pct(v)],['距MA200%','ma200_dist',1,v=>pct(v)],CH]],
+  ['oi','OI 异动','成交额池内 OI 24h 变化绝对值前 30',d.oi,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 1h%','oi1h',1,v=>pct(v)],['OI 6h%','oi6h',1,v=>pct(v)],['OI 24h%','oi24h',1,v=>pct(v)],CH]],
+  ['st','偷偷加仓','OI 24h ≥+10% 而价格 ±3% 内、OI ≥$3M：资金先进、价格未动',d.stealth,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 24h%','oi24h',1,v=>pct(v)],CH]],
+  ['ls','多空比极端','全网多头占比 ≥68% 或 ≤32%，拥挤一侧易被反向清算',d.ls,[S,['多头%','long_pct'],CH]],
+  ['fp','费率 90 天分位','当前费率在近 90 天的位置，高分位 = 多头拥挤；费率钉在下限时分位会失真，结合费率绝对值看',d.fund_pct,[S,F,['分位%','pct90'],['24h斜率','slope24',1,null,4],CH]],
+  ['fh','资金费率最高','当前费率前 15，多头付费最重',d.fund_hi,C],
+  ['fl','资金费率最低','当前费率后 15，负费率为空头付费、潜在轧空燃料',d.fund_lo,C],
+  ['all','成交额 Top100','按 24h 成交额排序的全池概览',d.all,C]];
+ document.getElementById('nav').innerHTML=B.map(b=>
+  `<a href="#${b[0]}">${b[1].split('（')[0]}<i>${(b[3]||[]).length}</i></a>`).join('');
+ document.getElementById('app').innerHTML=B.map(b=>
+  `<section id="${b[0]}"><div class=sec-h><h2>${b[1]}<i>${(b[3]||[]).length} 个</i></h2><p>${b[2]}</p></div>${table(b[3],b[4])}</section>`).join('');
+ filterRows()}
 load();setInterval(load,900000);
 </script></body></html>"""
 
