@@ -167,6 +167,9 @@ def gold():
 # 一段候选：成交额前50，5m/15m 八线粘合后大实体突破全部8线，RVOL>=1.5，时效<=6h。
 # 二段确认全满足才推TG：站稳8线簇外+发散+OI突破以来跟进>=3%
 # （顺BTC下行空单OI有序下降>=-10%也可）+顺BTC大势（逆势需OI>=8%）+费率不拥挤。
+# 另加OI启动规则（2026-12-29用户要求，AGT式结构完好等OI启动）：
+# 1h已收盘>全部8线 + OI 1h涨>=5% + 价格1h同步上涨 + 24h成交额>=$2M
+# + 费率不拥挤，同币6h去重，标注OI启动/价格/OI%/结构位，不带止盈。
 # TG_TOKEN/TG_CHAT_ID 环境变量读，没设则整轮跳过扫描（省CPU）不报错；
 # TG_DRY_RUN=1 时只打印不推。去重：同币+周期+方向 6h 一次。
 SIG_CST = timezone(timedelta(hours=8))
@@ -186,8 +189,12 @@ SIG_CFG = {"limit": 300, "squeeze_window": 24, "squeeze_spread": 0.012,
            "squeeze_slope": 0.008, "body_mult": 1.5, "spread_body_mult": 2.0,
            "vol_mult": 0, "confirm_bars": 8, "confirm_sep": 0.003,
            "second_leg_window": 40, "cooldown_bars": 48}
+SIG_OI_START_MIN = 5.0         # OI启动：OI 1h涨幅下限%
+SIG_OI_MIN_VOL = 2_000_000     # OI启动：24h成交额下限$（与build母集一致）
+SIG_OI_MAX_DIST = 6.0          # OI启动：距八线簇上沿上限%（已拉远=追高不推，起爆归两段式）
 SIG_UNIVERSE = []      # build() 每轮写入的成交额前50 [(raw, vol)]，扫描复用免重复请求
 SIG_FUNDING = {}       # build() 写入的 {raw: 费率%}，候选查费率复用
+SIG_OI_POOL = []       # build() 候选池 [{raw,vol,oi1h,oi,funding_pct}]，OI启动预筛复用
 SIG_SENT = {}          # 去重状态 {key: ts}，另落盘 best-effort
 
 def sig_log(*a):
@@ -623,6 +630,100 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     passed.sort(key=lambda x: x["ts"], reverse=True)
     return passed
 
+def sig_format_oi_start(p):
+    return (
+        f"OI启动 {disp(p['symbol'])} 1h 多头结构\n"
+        f"现价 {p['price']:.6g} | 价格1h {p['price_1h']:+.2f}% | "
+        f"OI 1h {p['oi_1h']:+.2f}%"
+        + (f"（OI ${p['oi']/1e6:.2f}M）" if p.get("oi") else "") + "\n"
+        f"结构位 八线簇上沿 {p['cluster_hi']:.6g}"
+        f"（现价在其上 {p['dist_cluster']:+.2f}%，1h收盘跌回簇内失效）| "
+        f"EMA9 {p['ema9']:.6g} | MA200 {p['ma200']:.6g}\n"
+        f"24h成交额 ${p['vol']/1e6:.2f}M | 费率 {p['funding']:+.3%}"
+    )
+
+def sig_oi_start_candidates(topn):
+    """OI启动预筛候选 [{raw,vol,oi1h,oi,funding_pct}]。
+    优先复用build候选池本轮OI1h（零额外请求）；独立干跑无池时
+    退回成交额前topn逐个拉OI 1h。"""
+    if SIG_OI_POOL:
+        return [c for c in SIG_OI_POOL
+                if (c.get("oi1h") or 0) >= SIG_OI_START_MIN
+                and (c.get("vol") or 0) >= SIG_OI_MIN_VOL]
+    vol_map = {}
+    try:
+        for t in sig_call(bn_get, "/fapi/v1/ticker/24hr"):
+            try: vol_map[t["symbol"]] = float(t["quoteVolume"])
+            except (KeyError, ValueError, TypeError): continue
+    except Exception as e:
+        sig_log(f"OI启动母集成交额拉取失败: {e}"); return []
+    out = []
+    for symbol in sig_universe(topn):
+        vol = vol_map.get(symbol, 0)
+        if vol < SIG_OI_MIN_VOL: continue
+        try:
+            rows = sig_call(sig_oi_history, symbol, "1h", 3)
+        except Exception as e:
+            sig_log(f"OI启动跳过 {disp(symbol)}: {e}"); continue
+        if len(rows) < 2 or not rows[-2]["oi"]: continue
+        oi1h = (rows[-1]["oi"]/rows[-2]["oi"]-1)*100
+        if oi1h >= SIG_OI_START_MIN:
+            pct = SIG_FUNDING.get(symbol)
+            out.append({"raw": symbol, "vol": vol, "oi1h": oi1h,
+                        "oi": rows[-1]["oi"], "funding_pct": pct})
+    return out
+
+def sig_oi_start_scan(topn=50):
+    """OI启动：1h收盘>全部8线 + OI1h>=5% + 价格1h同步上涨
+    + 成交额>=$2M + 费率不拥挤。返回合格列表。"""
+    cands = sig_oi_start_candidates(topn)
+    sig_log(f"OI启动预筛 {len(cands)} 个（OI1h>={SIG_OI_START_MIN:.0f}% "
+            f"且成交额>=${SIG_OI_MIN_VOL/1e6:.0f}M）")
+    passed, seen = [], set()
+    for c in cands:
+        symbol = c["raw"]
+        if symbol in seen: continue
+        seen.add(symbol)
+        try:
+            klines = sig_call(sig_fetch_klines, symbol, "1h", 60, warmup=200)
+        except Exception as e:
+            sig_log(f"OI启动跳过 {disp(symbol)} 1h: {e}"); continue
+        if len(klines) < 210: continue
+        closes = [k["c"] for k in klines]
+        lines = sig_compute_lines(closes)
+        idx = len(klines) - 2              # 最近已收盘1h
+        vals = [lines[k][idx] for k in SIG_ALL]
+        if any(v is None for v in vals): continue
+        close, cluster_hi = closes[idx], max(vals)
+        if close <= cluster_hi: continue   # 结构不在八线之上
+        if (close/cluster_hi-1)*100 > SIG_OI_MAX_DIST: continue  # 已拉远追高
+        price_1h = (close/closes[idx-1]-1)*100 if closes[idx-1] else None
+        if price_1h is None or price_1h <= 0: continue   # 价格未同步上涨
+        pct = c.get("funding_pct")
+        if pct is None:
+            pct = SIG_FUNDING.get(symbol)
+        if pct is not None:
+            rate = pct/100
+        else:
+            try:
+                d = sig_call(bn_get, "/fapi/v1/premiumIndex",
+                             {"symbol": symbol})
+                rate = float(d["lastFundingRate"])
+            except Exception:
+                rate = None
+        if rate is None or sig_funding_crowded(symbol, "多", rate):
+            continue
+        passed.append({
+            "symbol": symbol, "price": klines[-1]["c"],
+            "price_1h": price_1h, "oi_1h": c["oi1h"], "oi": c.get("oi"),
+            "vol": c["vol"], "funding": rate,
+            "cluster_hi": cluster_hi,
+            "dist_cluster": (close/cluster_hi-1)*100,
+            "ema9": lines["ema9"][idx], "ma200": lines["ma200"][idx]})
+    sig_log(f"OI启动合格 {len(passed)} 个")
+    passed.sort(key=lambda x: x["oi_1h"], reverse=True)
+    return passed
+
 def _sig_state_path():
     return os.environ.get("SIGNAL_STATE_FILE", "signal_state.json")
 
@@ -654,17 +755,20 @@ def signal_scan_and_push(topn=None, dry_run=False):
     if topn is None:
         topn = int(os.environ.get("SIGNAL_TOP_N", "50"))
     passed = sig_scan(topn=topn)
-    if not passed:
+    oi_passed = sig_oi_start_scan(topn=topn)
+    if not passed and not oi_passed:
         sig_log("无合格信号，不推。"); return 0
     _sig_load_state()
     now = time.time()
     for k in [k for k, v in SIG_SENT.items()
               if now-v >= SIG_DEDUPE_HOURS*3600]:
         del SIG_SENT[k]
+    queue = [(f"{p['symbol']}|{p['bar']}|{p['dir']}", sig_format_signal(p))
+             for p in passed]
+    queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p))
+              for p in oi_passed]
     sent = 0
-    for p in passed:
-        key = f"{p['symbol']}|{p['bar']}|{p['dir']}"
-        msg = sig_format_signal(p)
+    for key, msg in queue:
         if key in SIG_SENT:
             sig_log(f"去重跳过 {key}"); continue
         if dry_run:
@@ -826,6 +930,9 @@ def build():
         a["oi"]=o.get("oi"); a["oi1h"]=o.get("oi1h"); a["oi6h"]=o.get("oi6h"); a["oi24h"]=o.get("oi24h")
         a["turnover"]=round(a["vol"]/a["oi"],2) if a.get("oi") else None
     A={a["raw"]:a for a in ana}
+    SIG_OI_POOL[:] = [{"raw":a["raw"],"vol":a.get("vol"),"oi1h":a.get("oi1h"),
+                       "oi":a.get("oi"),"funding_pct":a.get("funding")}
+                      for a in ana]
     # ---- 今日精选：门槛+打分，最多2多1空，无合格空着 ----
     def long_score(a):
         if a["oi24h"] is None: return None
