@@ -680,7 +680,102 @@ def signal_scan_and_push(topn=None, dry_run=False):
         _sig_save_state()
     return sent
 
+def hourly(sym):
+    """1h K线(320根≈13天)一次算多板块指标：量比/涨跌多周期/MA200/Fib/成本/稳步/深跌。"""
+    try:
+        rows = bn_get("/fapi/v1/klines", {"symbol": sym, "interval": "1h", "limit": "320"})
+        if len(rows) < 260: return None
+        o=[float(r[1]) for r in rows]; h=[float(r[2]) for r in rows]
+        l=[float(r[3]) for r in rows]; c=[float(r[4]) for r in rows]
+        qv=[float(r[7]) for r in rows]; v=[float(r[5]) for r in rows]
+        price=c[-1]
+        def chg(n): return round((price/c[-1-n]-1)*100,2) if len(c)>n and c[-1-n] else None
+        # 量比：近24h成交额 / 前6个完整日均值（参考口径）
+        last24=sum(qv[-24:]); prev=[sum(qv[-24*(i+1):-24*i]) for i in range(1,7)]
+        vr=round(last24/(sum(prev)/6),2) if prev and sum(prev)>0 else None
+        ma200_1h=sum(c[-200:])/200
+        c4=c[3::4]  # 合成4h收盘
+        ma200_4h=sum(c4[-200:])/200 if len(c4)>=200 else (sum(c4)/len(c4) if c4 else None)
+        # ATR14(1h) 与 RSI14
+        trs=[max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1])) for i in range(1,len(c))]
+        atr=sum(trs[-14:])/14
+        gains=[max(c[i]-c[i-1],0) for i in range(len(c)-14,len(c))]
+        losses=[max(c[i-1]-c[i],0) for i in range(len(c)-14,len(c))]
+        rsi=100-100/(1+(sum(gains)/14)/((sum(losses)/14) or 1e-12))
+        # Fib：近240h波段高点及其前低点，61.8%回踩位
+        seg_h=h[-240:]; hi_i=seg_h.index(max(seg_h)); hi=max(seg_h)
+        lo=min(l[-240:-240+hi_i+1]) if hi_i>0 else min(l[-240:])
+        rng=hi-lo; fib618=hi-rng*0.618 if rng>0 else None
+        touches=sum(1 for x in l[-120:] if fib618 and abs(x/fib618-1)<0.01)
+        # 成本：VWAP 24h / 7天(筹码成本代理)
+        def vwap(n):
+            pv=sum((h[i]+l[i]+c[i])/3*v[i] for i in range(len(c)-n,len(c)))
+            vv=sum(v[-n:]); return pv/vv if vv else None
+        vw24, vw7 = vwap(24), vwap(168)
+        # 稳步上涨48h：涨幅/最大回撤/阳线占比
+        seg=c[-48:]; peak=seg[0]; maxdd=0
+        for x in seg:
+            peak=max(peak,x); maxdd=min(maxdd,(x/peak-1)*100)
+        yang=round(sum(1 for i in range(len(c)-48,len(c)) if c[i]>o[i])/48*100)
+        hi_all=max(h); lo_all=min(l)
+        return {"sym":disp(sym),"raw":sym,"price":price,"vr":vr,
+            "chg1h":chg(1),"chg4h":chg(4),"chg48":chg(48),
+            "d_ma200_1h":round((price/ma200_1h-1)*100,2),
+            "d_ma200_4h":round((price/ma200_4h-1)*100,2) if ma200_4h else None,
+            "ma200_1h":ma200_1h,"atr_pct":round(atr/price*100,2),"rsi":round(rsi,1),
+            "fib618":fib618,"dist_fib":round((price/fib618-1)*100,2) if fib618 else None,
+            "touches":touches,"swing_hi":hi,
+            "vwap24":vw24,"dist_vwap":round((price/vw24-1)*100,2) if vw24 else None,
+            "chip":vw7,"dist_chip":round((price/vw7-1)*100,2) if vw7 else None,
+            "maxdd48":round(maxdd,2),"yang48":yang,
+            "dist_hi":round((price/hi_all-1)*100,1),
+            "dist_lo":round((price/lo_all-1)*100,1),
+            "recent_lo":min(l[-6:]),"recent_hi":max(h[-6:]),
+            "range_hi":max(h[-24:]),"range_lo":min(l[-24:])}
+    except Exception:
+        return None
+
+def ignite_scan(sym):
+    """15m 最近4根：巨量大实体穿越八线（复用sig_compute_lines）。"""
+    try:
+        ks=sig_fetch_klines(sym,"15m",limit=80,warmup=200)
+        if len(ks)<220: return None
+        closes=[k["c"] for k in ks]; lines=sig_compute_lines(closes)
+        out=[]
+        for i in range(len(ks)-5,len(ks)-1):
+            vals=[lines[k][i] for k in SIG_ALL]
+            if any(x is None for x in vals): continue
+            body=(closes[i]/ks[i]["o"]-1)*100
+            avgv=sum(k["vol"] for k in ks[i-20:i])/20
+            volx=ks[i]["vol"]/avgv if avgv else 0
+            if volx<3 or abs(body)<1.0: continue
+            if body>0 and closes[i]>max(vals) and ks[i]["o"]<=max(vals):
+                out.append({"sym":disp(sym),"raw":sym,"price":closes[-1],
+                    "dir":"多","body":round(body,2),"volx":round(volx,1),
+                    "bars_ago":len(ks)-2-i})
+            elif body<0 and closes[i]<min(vals) and ks[i]["o"]>=min(vals):
+                out.append({"sym":disp(sym),"raw":sym,"price":closes[-1],
+                    "dir":"空","body":round(body,2),"volx":round(volx,1),
+                    "bars_ago":len(ks)-2-i})
+        return out or None
+    except Exception:
+        return None
+
+def ma5m(sym):
+    """精选终选：5m MA200距离/ATR/近3根极值，定结构止损。"""
+    try:
+        rows=bn_get("/fapi/v1/klines",{"symbol":sym,"interval":"5m","limit":"260"})
+        c=[float(r[4]) for r in rows]; h=[float(r[2]) for r in rows]; l=[float(r[3]) for r in rows]
+        if len(c)<210: return None
+        ma=sum(c[-200:])/200
+        trs=[max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1])) for i in range(1,len(c))]
+        return {"ma200_5m":ma,"d5":round((c[-1]/ma-1)*100,2),
+                "atr5":sum(trs[-14:])/14,"lo3":min(l[-4:-1]),"hi3":max(h[-4:-1])}
+    except Exception:
+        return None
+
 def build():
+    t0=time.time(); req0=[0]
     if PERPS["set"] is None or time.time()-PERPS["ts"] > 86400:
         info = bn_get("/fapi/v1/exchangeInfo")
         PERPS["set"] = {s["symbol"] for s in info["symbols"]
@@ -709,81 +804,165 @@ def build():
                        if t["vol"] >= 10_000_000][:50]
     SIG_FUNDING.clear(); SIG_FUNDING.update(funding)
     by_raw = {t["raw"]: t for t in ticks}
-    gainers = sorted(ticks, key=lambda x: x["chg"], reverse=True)[:30]
-    losers = sorted(ticks, key=lambda x: x["chg"])[:15]
-    fund_hi = sorted(ticks, key=lambda x: x["funding"], reverse=True)[:15]
-    fund_lo = sorted(ticks, key=lambda x: x["funding"])[:15]
-    pool_raw = []
-    for src in (sorted(ticks, key=lambda x: x["vol"], reverse=True)[:50],
-                gainers[:20], losers[:10]):
+    btc_chg = by_raw.get("BTCUSDT",{}).get("chg",0) or 0
+    # 候选池：成交额前60 + 涨幅前15 + 跌幅前10，去重≤80，只对池内拉K线/OI
+    pool=[]
+    for src in (sorted(ticks,key=lambda x:x["vol"],reverse=True)[:60],
+                sorted(ticks,key=lambda x:x["chg"],reverse=True)[:25],
+                sorted([t for t in ticks if 1<=t["chg"]<=30],key=lambda x:x["vol"],reverse=True)[60:95],
+                sorted(ticks,key=lambda x:x["chg"])[:10]):
         for t in src:
-            if t["raw"] not in pool_raw: pool_raw.append(t["raw"])
-    pool_raw = pool_raw[:70]
-    # 低并发 + 全局限速：总请求 ~70+50+40+24 ≈ 184/轮，摊到 ~45s+
+            if t["raw"] not in pool: pool.append(t["raw"])
+    pool=pool[:105]
     with ThreadPoolExecutor(3) as ex:
-        ana = [r for r in ex.map(analyze, pool_raw) if r]
-        ois = [r for r in ex.map(oi_change, pool_raw[:50]) if r]
-        lss = [r for r in ex.map(ls_ratio, pool_raw[:40]) if r]
-        fpool = list(dict.fromkeys([t["raw"] for t in fund_hi+fund_lo+gainers[:10]]))[:24]
-        fss = [r for r in ex.map(funding_stats, fpool) if r]
-    oi_map = {o["raw"]: o for o in ois}
-    ls_map = {o["raw"]: o for o in lss}
+        ana=[r for r in ex.map(hourly,pool) if r]
+        ois=[r for r in ex.map(oi_change,pool) if r]
+    oi_map={o["raw"]:o for o in ois}
     for a in ana:
-        t = by_raw.get(a["raw"], {})
-        a["chg"] = t.get("chg"); a["vol"] = t.get("vol")
-        a["funding"] = t.get("funding")
-        o = oi_map.get(a["raw"], {})
-        a["oi24h"] = o.get("oi24h"); a["oi"] = o.get("oi")
-        a["long_pct"] = ls_map.get(a["raw"], {}).get("long_pct")
-        # 共振打分
-        sc = 0; tags = []
-        if (a["chg"] or 0) > 3: sc += 1; tags.append("涨幅")
-        if (a["oi24h"] or 0) > 5: sc += 1; tags.append("OI增")
-        if (a["rvol"] or 0) >= 2: sc += 1; tags.append("爆量")
-        if a["state"] == "向上穿越": sc += 1; tags.append("穿越")
-        if a["bb_pct"] <= 25 and a["bb_exp"]: sc += 1; tags.append("压缩扩张")
-        if a["long_pct"] is not None and a["long_pct"] <= 45: sc += 1; tags.append("空头拥挤")
-        if (a["funding"] or 0) < 0: sc += 1; tags.append("负费率")
-        a["score"] = sc; a["tags"] = "/".join(tags)
-    for o in ois:
-        t = by_raw.get(o["raw"], {}); o["chg"] = t.get("chg")
-    for o in lss:
-        t = by_raw.get(o["raw"], {}); o["chg"] = t.get("chg")
-    for o in fss:
-        t = by_raw.get(o["raw"], {}); o["chg"] = t.get("chg")
-    resonance = sorted([a for a in ana if a["score"] >= 3],
-                       key=lambda x: (x["score"], x["chg"] or 0), reverse=True)[:25]
-    ignition = sorted([a for a in ana if a["state"]],
-                      key=lambda x: x["spread"])[:30]
-    squeeze = sorted([a for a in ana if a["bb_pct"] <= 25 or a["spread"] < 2],
-                     key=lambda x: x["bb_pct"])[:25]
-    rvol_board = sorted([a for a in ana if (a["rvol"] or 0) >= 1.5],
-                        key=lambda x: x["rvol"], reverse=True)[:25]
-    fib_board = sorted([a for a in ana if a["fib_d618"] is not None
-                        and a["fib_d618"] <= 8 and (a["chg"] or 0) > -15],
-                       key=lambda x: x["fib_d618"])[:25]
-    cost_board = sorted([a for a in ana if a["vwap_dist"] is not None
-                         and abs(a["vwap_dist"]) <= 3],
-                        key=lambda x: abs(x["vwap_dist"]))[:25]
-    stealth = sorted([o for o in ois if (o["oi24h"] or 0) >= 10
-                      and abs(o["chg"] or 0) <= 3 and (o["oi"] or 0) >= 3e6],
-                     key=lambda x: x["oi24h"], reverse=True)[:20]
-    ls_extreme = sorted([o for o in lss if o["long_pct"] >= 68 or o["long_pct"] <= 32],
-                        key=lambda x: abs(x["long_pct"]-50), reverse=True)[:25]
-    fund_pct = sorted(fss, key=lambda x: x["pct90"], reverse=True)[:25]
-    ois_sorted = sorted(ois, key=lambda x: abs(x["oi24h"] or 0), reverse=True)[:30]
+        t=by_raw.get(a["raw"],{})
+        a["chg"]=t.get("chg"); a["vol"]=t.get("vol"); a["funding"]=t.get("funding")
+        a["rs"]=round((a["chg"] or 0)-btc_chg,2)
+        o=oi_map.get(a["raw"],{})
+        a["oi"]=o.get("oi"); a["oi1h"]=o.get("oi1h"); a["oi6h"]=o.get("oi6h"); a["oi24h"]=o.get("oi24h")
+        a["turnover"]=round(a["vol"]/a["oi"],2) if a.get("oi") else None
+    A={a["raw"]:a for a in ana}
+    # ---- 今日精选：门槛+打分，最多2多1空，无合格空着 ----
+    def long_score(a):
+        if a["oi24h"] is None: return None
+        if not (1<=(a["chg"] or 0)<=30): return None
+        if (a["vr"] or 0)<2 or a["oi24h"]<10: return None
+        if not (-2<=a["d_ma200_1h"]<=10): return None
+        if (a["funding"] or 0)>=0.05: return None
+        sc=(min(a["vr"],8)*10+min(a["oi24h"],80)*0.6+max(a["rs"],0)*2
+            +(6-abs(a["d_ma200_1h"]-1.5))*3-(a["funding"] or 0)*100)
+        return round(sc,1)
+    cands=[]
+    for a in ana:
+        sc=long_score(a)
+        if sc: a["score"]=sc; cands.append(a)
+    cands.sort(key=lambda x:x["score"],reverse=True)
+    picks=[]
+    with ThreadPoolExecutor(3) as ex:
+        m5=list(ex.map(ma5m,[a["raw"] for a in cands[:8]]))
+    for a,m in zip(cands[:8],m5):
+        if len([p for p in picks if p["side"]=="多"])>=2: break
+        if not m or not (-0.3<=m["d5"]<=3.5): continue
+        entry=a["price"]
+        stop=min(m["ma200_5m"]*0.995, m["lo3"], entry-1.5*m["atr5"])
+        risk=(entry/stop-1)*100
+        if risk<=0 or risk>6: continue
+        picks.append({"sym":a["sym"],"side":"多","price":entry,"entry":entry,
+            "stop":stop,"target":entry+(entry-stop)*2,"risk":round(risk,2),"rr":2,
+            "score":a["score"],
+            "reason":f"量比{a['vr']}× · OI24h{a['oi24h']:+.0f}% · RS{a['rs']:+.1f}% · 距5mMA200{m['d5']:+.1f}% · 24h{a['chg']:+.1f}%",
+            "risk_note":"费率转拥挤或跌回MA200下方失效" if (a["funding"] or 0)>0.02 else "量能/OI跟进中断则失效"})
+    # 空头精选：48h领涨后转弱、跌破1h MA200、费率不极端负
+    shorts=[a for a in ana if (a["chg48"] or 0)>=15 and (a["chg"] or 0)<0
+            and a["d_ma200_1h"]<0 and (a["funding"] or 0)>-0.05]
+    shorts.sort(key=lambda x:x["chg48"],reverse=True)
+    if shorts:
+        a=shorts[0]; entry=a["price"]
+        stop=max(a["recent_hi"], entry*(1+1.5*a["atr_pct"]/100))
+        risk=(stop/entry-1)*100
+        if 0<risk<=6:
+            picks.append({"sym":a["sym"],"side":"空","price":entry,"entry":entry,
+                "stop":stop,"target":entry-(stop-entry)*2,"risk":round(risk,2),"rr":2,
+                "score":round(a["chg48"],1),
+                "reason":f"48h涨{a['chg48']:.0f}%后转跌 · 跌破1hMA200 {a['d_ma200_1h']:.1f}% · 24h{a['chg']:+.1f}%",
+                "risk_note":"重新站上MA200或放量反抽失效"})
+    # ---- 各板块 ----
+    fib=sorted([a for a in ana if a["dist_fib"] is not None and abs(a["dist_fib"])<=3
+                and a["d_ma200_4h"] is not None and a["d_ma200_4h"]>-5],
+               key=lambda x:abs(x["dist_fib"]))[:20]
+    costs=sorted([a for a in ana if a["dist_chip"] is not None],
+                 key=lambda x:abs(x["dist_chip"]))[:20]
+    for a in costs:
+        a["tag"]="多头套牢" if a["dist_chip"]<-15 else ("获利盘厚" if a["dist_chip"]>15 else "成本附近")
+    strong=sorted([a for a in ana if (a["vr"] or 0)>=4 and abs(a["chg1h"] or 0)>=1],
+                  key=lambda x:x["vr"],reverse=True)[:15]
+    fund_push=[]
+    for a in ana:
+        if a["oi24h"] is None or a["oi24h"]<15: continue
+        sc=min(a["oi24h"],150)*0.4+max(a["rs"],0)*2+min(a["vr"] or 0,8)*5
+        a2=dict(a); a2["fscore"]=round(sc,1)
+        a2["tier"]="强" if sc>=60 else ("中" if sc>=35 else "弱")
+        a2["stage"]="已回落" if (a["chg1h"] or 0)<-1 else "推进中"
+        fund_push.append(a2)
+    fund_push=sorted(fund_push,key=lambda x:x["fscore"],reverse=True)[:20]
+    oi_lead=sorted([a for a in ana if (a["oi6h"] or 0)>=8 and (a["oi6h"] or 0)>(a["chg4h"] or 0)*2],
+                   key=lambda x:x["oi6h"],reverse=True)[:20]
+    with ThreadPoolExecutor(3) as ex:
+        ign=[r for r in ex.map(ignite_scan,[t["raw"] for t in
+             sorted(ticks,key=lambda x:x["vol"],reverse=True)[:40]]) if r]
+    ign=[x for sub in ign for x in sub]
+    for x in ign:
+        a=A.get(x["raw"],{}); x["chg"]=a.get("chg"); x["vol"]=a.get("vol")
+    ign_up=sorted([x for x in ign if x["dir"]=="多"],key=lambda x:x["volx"],reverse=True)[:15]
+    ign_dn=sorted([x for x in ign if x["dir"]=="空"],key=lambda x:x["volx"],reverse=True)[:15]
+    turnover=sorted([a for a in ana if (a["turnover"] or 0)>=1.5],
+                    key=lambda x:x["turnover"],reverse=True)[:20]
+    yidong=sorted([a for a in ana if (a["vr"] or 0)>=2.5 and (a["oi24h"] or 0)>=3],
+                  key=lambda x:x["vr"],reverse=True)[:20]
+    for a in yidong: a["stage"]="抬升中" if (a["chg1h"] or 0)>=0 else "已回落"
+    deep=sorted([a for a in ana if a["dist_hi"]<=-60],
+                key=lambda x:(x["oi24h"] or -99),reverse=True)[:15]
+    watch=[]
+    for s in ("BTCUSDT","ETHUSDT"):
+        a=A.get(s)
+        if a:
+            a=dict(a); a["state"]="震荡" if abs(a["chg"] or 0)<2 else ("偏强" if a["chg"]>0 else "偏弱")
+            a["range_pos"]=round((a["price"]-a["range_lo"])/max(a["range_hi"]-a["range_lo"],1e-12)*100,1)
+            watch.append(a)
+    ma_board=sorted(ana,key=lambda x:x["vol"] or 0,reverse=True)[:25]
+    steady=sorted([a for a in ana if (a["chg48"] or 0)>=10 and a["maxdd48"]>=-8
+                   and a["d_ma200_1h"]>0],key=lambda x:x["chg48"],reverse=True)[:15]
+    burst=[]
+    for a in ana:
+        if a["d_ma200_4h"] is None: continue
+        side=None
+        if a["d_ma200_4h"]>0 and a["rsi"]>=55 and (a["oi6h"] or 0)>=3: side="多"
+        elif a["d_ma200_4h"]<0 and a["rsi"]<=45 and (a["oi6h"] or 0)>=3: side="空"
+        if side:
+            a2=dict(a); a2["side"]=side
+            a2["reason"]=f"{'多头偏多' if side=='多' else '空头偏空'} / RSI{a['rsi']:.0f} / OI6h{a['oi6h']:+.1f}%"
+            burst.append(a2)
+    burst=sorted(burst,key=lambda x:abs(x["oi6h"] or 0),reverse=True)[:15]
+    stampede=sorted([a for a in ana if ((a["funding"] or 0)>=0.05 and (a["oi1h"] or 0)<=-2)
+                     or ((a["funding"] or 0)<=-0.05 and (a["oi1h"] or 0)<=-2)],
+                    key=lambda x:abs(x["funding"] or 0),reverse=True)[:15]
+    for a in stampede:
+        a["tag"]="多头拥挤减仓" if a["funding"]>0 else "空头拥挤减仓"
+    # 三榜共振：精选/资金推动/异动/起爆 至少两榜
+    boards_of={}
+    for name,rows in (("今日精选",picks),("资金推动",fund_push),("异动榜",yidong),
+                      ("刚起爆",ign_up),("刚向下起爆",ign_dn)):
+        for r in rows: boards_of.setdefault(r["sym"],[]).append(name)
+    resonance=[]
+    for sym,bs in boards_of.items():
+        if len(bs)>=2:
+            a=next((x for x in ana if x["sym"]==sym),{})
+            resonance.append({"sym":sym,"boards":"/".join(bs),"count":len(bs),
+                              "price":a.get("price"),"chg":a.get("chg"),"vr":a.get("vr")})
+    resonance.sort(key=lambda x:x["count"],reverse=True)
+    up=sum(1 for t in ticks if t["chg"]>0)
+    hottest=max(ticks,key=lambda x:x["chg"]) if ticks else None
     def clean(rows):
-        for r in rows: r.pop("raw", None)
-        return rows
-    return {"ts": int(time.time()), "count": len(ticks), "gold": gold(),
-            "gainers": clean(gainers), "losers": clean(losers),
-            "fund_hi": clean(fund_hi), "fund_lo": clean(fund_lo),
-            "resonance": clean(resonance), "ignition": clean(ignition),
-            "squeeze": clean(squeeze), "rvol": clean(rvol_board),
-            "fib": clean(fib_board), "cost": clean(cost_board),
-            "oi": clean(ois_sorted), "stealth": clean(stealth),
-            "ls": clean(ls_extreme), "fund_pct": clean(fund_pct),
-            "all": clean(sorted(ticks, key=lambda x: x["vol"], reverse=True)[:100])}
+        out=[]
+        for r in rows:
+            r=dict(r); r.pop("raw",None); out.append(r)
+        return out
+    return {"ts":int(time.time()),"count":len(ticks),"gold":gold(),
+        "build_secs":round(time.time()-t0,1),
+        "up_pct":round(up/len(ticks)*100,1) if ticks else 0,
+        "movers":sum(1 for t in ticks if abs(t["chg"])>=3),
+        "hottest":clean([hottest])[0] if hottest else None,
+        "picks":clean(picks),"fib":clean(fib),"costs":clean(costs),
+        "strong":clean(strong),"fund_push":clean(fund_push),
+        "oi_lead":clean(oi_lead),"ign_up":clean(ign_up),"ign_dn":clean(ign_dn),
+        "turnover":clean(turnover),"yidong":clean(yidong),"deep":clean(deep),
+        "watch":clean(watch),"ma_board":clean(ma_board),
+        "steady":clean(steady),"burst":clean(burst),
+        "stampede":clean(stampede),"resonance":clean(resonance)}
 
 def refresh():
     if not BUILD_LOCK.acquire(blocking=False):
@@ -863,7 +1042,7 @@ tbody tr:hover td:first-child{background:#171d24}
  <div class=tools><input id=q type=search placeholder="搜索币种，如 BTC / PEPE" oninput="filterRows()">
  <nav id=nav></nav></div>
  <div id=app></div>
- <div class=foot>口径：币安 USDT 永续公开行情，成交额 ≥ $2M 入池；八线 = MA(20,60,200)+EMA(9,20,60,122,200)，4h 计算。数据每 15 分钟后台刷新，页面只读缓存。点表头排序，搜索框过滤当前页所有表格。本页只做筛选提示，不含止盈参考位，不构成交易建议。</div>
+ <div class=foot>口径：币安 USDT 永续公开行情，成交额 ≥ $2M 入池；八线 = MA(20,60,200)+EMA(9,20,60,122,200)，4h 计算。数据每 15 分钟后台刷新，页面只读缓存。点表头排序，搜索框过滤当前页所有表格。量比=近24h成交额/前6日均值。精选含入场/止损/2R目标为计划参考,不构成交易建议。跨所对照与纳指期货数据源未接,暂缺。</div>
 </main>
 <script>
 const fmt=(v,d=2)=>v==null||isNaN(v)?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
@@ -892,44 +1071,44 @@ const C=[S,P,CH,V,F];
 async function load(){
  let d;try{d=await(await fetch('/api/data')).json()}catch(e){
   document.getElementById('summary').textContent='数据读取失败，稍后点刷新重试。';return}
- if(d.err&&!d.gainers){document.getElementById('meta').textContent='首次抓取中…';
+ if(d.err&&!d.picks){document.getElementById('meta').textContent='首次抓取中…';
   document.getElementById('summary').textContent='首次抓取公开行情约需 1 分钟，页面会自动重试。';
   setTimeout(load,15000);return}
- const all=d.all||[],up=all.filter(t=>t.chg>0).length;
- const btc=all.find(t=>t.sym=='BTC')||(d.gainers||[]).find(t=>t.sym=='BTC');
- const top=(d.resonance||[])[0];
+ const all=d.watch||[],up=Math.round((d.up_pct||0)/100*(d.count||0));
+ const btc=all.find(t=>t.sym=='BTC');
+ const top=(d.picks||[])[0];
  document.getElementById('meta').innerHTML=
   `更新 <b>${new Date(d.ts*1000).toLocaleString()}</b><br>覆盖 <b>${d.count}</b> 个永续 · 15 分钟刷新`;
  const kpi=(k,v,s,c)=>`<div class=kpi><div class=k>${k}</div><div class="v ${c||''}">${v}</div><div class=s>${s}</div></div>`;
  document.getElementById('kpis').innerHTML=
   kpi('覆盖永续',d.count,'成交额 ≥ $2M 入池')+
-  kpi('成交额Top100 上涨',up+' / '+all.length,'24h 涨跌家数比',up>=all.length/2?'up':'dn')+
-  kpi('共振强档',(d.resonance||[]).length+' 个',top?('居首 '+top.sym+' · '+top.score+' 分'):'暂无多信号叠加','yl')+
-  kpi('挤压候选',(d.squeeze||[]).length+' 个','BB 压缩 / 八线粘合')+
+  kpi('上涨占比',(d.up_pct??'—')+'%','异动(|24h|≥3%) '+(d.movers??'—')+' 个',(d.up_pct||0)>=50?'up':'dn')+
+  kpi('今日精选',(d.picks||[]).length+' 个',top?(top.sym+' '+top.side+' · '+top.score+' 分'):'无合格不硬凑','yl')+
+  kpi('资金推动',(d.fund_push||[]).length+' 个','OI24h≥15% 且相对强度靠前')+
   kpi('伦敦金 XAU',d.gold?'$'+fmt(d.gold.price,1):'—',btc?('BTC $'+fmt(btc.price,0)+' · '+pct(btc.chg)):'BTC —');
  document.getElementById('summary').innerHTML=
-  `<b>市场摘要</b>　Top100 中 <b>${up}</b> 个上涨`+
+  `<b>市场摘要</b>　上涨占比 <b>${d.up_pct??'—'}%</b>`+
   (btc?`，BTC 24h <b class="${cls(btc.chg)}">${pct(btc.chg)}</b>`:'')+
-  `；共振强档 <b>${(d.resonance||[]).length}</b> 个`+
-  (top?`（居首 ${top.sym}，${top.tags||''}）`:'')+
-  `，偷偷加仓 <b>${(d.stealth||[]).length}</b> 个，八线起爆候选 <b>${(d.ignition||[]).length}</b> 个。`+
-  `先看共振与偷偷加仓，再用挤压/RVOL 等方向确认，费率与多空比极端只作拥挤度参考。`;
+  (d.hottest?`；今日最猛 <b>${d.hottest.sym}</b> <b class=up>${pct(d.hottest.chg)}</b>`:'')+
+  `；精选 <b>${(d.picks||[]).length}</b> 个，资金推动 <b>${(d.fund_push||[]).length}</b> 个，刚起爆 <b>${(d.ign_up||[]).length}</b> / 向下 <b>${(d.ign_dn||[]).length}</b>，踩踏预警 <b>${(d.stampede||[]).length}</b> 个。先看精选与三榜共振，其余板块作验证与观察。`;
  const B=[
-  ['res','共振强档','多信号叠加打分 ≥3：涨幅 / OI增 / 爆量 / 八线穿越 / 压缩扩张 / 空头拥挤 / 负费率',d.resonance,[S,['分','score'],CH,['OI24h%','oi24h',1,v=>pct(v)],['RVOL','rvol'],F,['信号','tags',0,v=>v||'—']]],
-  ['gain','涨幅榜','24h 涨幅前 30，追高前先看费率与 OI 是否跟进',d.gainers,C],
-  ['lose','跌幅榜','24h 跌幅前 15',d.losers,C],
-  ['ign','八线起爆候选（4h）','价格穿越全部 8 线或八线极差 <2% 粘合中，按极差升序',d.ignition,[S,P,['八线极差%','spread'],['状态','state',0,v=>v||'—'],CH]],
-  ['sq','挤压候选','4h 布林带宽分位 ≤25% 或八线粘合，只提示波动将放大、不定方向',d.squeeze,[S,P,['BB分位%','bb_pct'],['扩张','bb_exp',0,v=>v?'是':'否'],['八线极差%','spread'],CH]],
-  ['rv','RVOL 爆量（4h）','已收盘 4h 量 / 前 20 根均量 ≥1.5，低量基数币会虚高、打折看',d.rvol,[S,P,['RVOL','rvol'],CH,V]],
-  ['fib','Fib 回踩','近波段回踩 61.8% 位附近（位置差 ≤8），且 24h 未大跌',d.fib,[S,P,['61.8%位','fib618',0,null,6],['波段位置%','fib_pos'],CH]],
-  ['cost','成本位附近','现价距 30 天 VWAP ±3% 内，附距 MA200 距离',d.cost,[S,P,['VWAP','vwap',0,null,6],['距VWAP%','vwap_dist',1,v=>pct(v)],['距MA200%','ma200_dist',1,v=>pct(v)],CH]],
-  ['oi','OI 异动','成交额池内 OI 24h 变化绝对值前 30',d.oi,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 1h%','oi1h',1,v=>pct(v)],['OI 6h%','oi6h',1,v=>pct(v)],['OI 24h%','oi24h',1,v=>pct(v)],CH]],
-  ['st','偷偷加仓','OI 24h ≥+10% 而价格 ±3% 内、OI ≥$3M：资金先进、价格未动',d.stealth,[S,['OI$M','oi',0,v=>fmt(v/1e6,1)],['OI 24h%','oi24h',1,v=>pct(v)],CH]],
-  ['ls','多空比极端','全网多头占比 ≥68% 或 ≤32%，拥挤一侧易被反向清算',d.ls,[S,['多头%','long_pct'],CH]],
-  ['fp','费率 90 天分位','当前费率在近 90 天的位置，高分位 = 多头拥挤；费率钉在下限时分位会失真，结合费率绝对值看',d.fund_pct,[S,F,['分位%','pct90'],['24h斜率','slope24',1,null,4],CH]],
-  ['fh','资金费率最高','当前费率前 15，多头付费最重',d.fund_hi,C],
-  ['fl','资金费率最低','当前费率后 15，负费率为空头付费、潜在轧空燃料',d.fund_lo,C],
-  ['all','成交额 Top100','按 24h 成交额排序的全池概览',d.all,C]];
+  ['picks','今日精选','门槛:量比>2、OI24h>10%、距5mMA200 -0.3~3.5%、24h涨1~30%、费率不拥挤;打分取最多2多+1空,无合格空着。止损取MA200破0.5%/近3根5m极值/1.5ATR最保守者,目标2R,止损>6%剔除',d.picks,[S,['方向','side',0,v=>v],P,['入场','entry',0,null,6],['止损','stop',0,null,6],['目标2R','target',0,null,6],['风险%','risk'],['分','score'],['理由','reason',0,v=>v||'—'],['主要风险','risk_note',0,v=>v||'—']]],
+  ['res','三榜共振','同时出现在精选/资金推动/异动/刚起爆中至少两榜',d.resonance,[S,['上榜数','count'],['板块','boards',0,v=>v],P,CH,['量比','vr']]],
+  ['fib','61.8%回踩支撑','近240h波段高低点Fib61.8%位±3%内,且4h MA200上方不深(>-5%),趋势未坏才入榜',d.fib,[S,P,['61.8%位','fib618',0,null,6],['距Fib%','dist_fib',1,v=>pct(v)],['触碰次数','touches'],['距4hMA200%','d_ma200_4h',1,v=>pct(v)],CH]],
+  ['cost','主力成本','筹码成本=7天VWAP,附24h VWAP;现价远低于成本=套牢盘重,远高于=获利盘厚',d.costs,[S,P,['筹码成本','chip',0,null,6],['距成本%','dist_chip',1,v=>pct(v)],['24hVWAP','vwap24',0,null,6],['量比','vr'],['OI24h%','oi24h',1,v=>pct(v)],['标签','tag',0,v=>v]]],
+  ['strong','强信号','量比≥4且1h涨跌≥1%:量能突然爆发',d.strong,[S,P,CH,['1h%','chg1h',1,v=>pct(v)],['量比','vr'],V]],
+  ['fp2','资金推动','OI24h≥15%,按OI增幅/相对BTC强度/量比打分分强中弱',d.fund_push,[S,P,CH,['OI24h%','oi24h',1,v=>pct(v)],['RS%','rs',1,v=>pct(v)],F,['量比','vr'],['分','fscore'],['档','tier',0,v=>v],['阶段','stage',0,v=>v]]],
+  ['oil','OI领先启动','OI 6h增幅≥8%且领先价格4h涨幅2倍以上:资金先进场',d.oi_lead,[S,P,CH,['4h%','chg4h',1,v=>pct(v)],['OI1h%','oi1h',1,v=>pct(v)],['OI6h%','oi6h',1,v=>pct(v)],['量比','vr'],V]],
+  ['ignu','刚起爆','15m最近4根内巨量(≥3x)大阳线穿越全部八线',d.ign_up,[S,P,CH,['实体%','body',1,v=>pct(v)],['量倍','volx'],['几根前','bars_ago'],V]],
+  ['ignd','刚向下起爆','15m最近4根内巨量大阴线跌破全部八线',d.ign_dn,[S,P,CH,['实体%','body',1,v=>pct(v)],['量倍','volx'],['几根前','bars_ago'],V]],
+  ['turn','天量换手','24h成交额/OI≥1.5:筹码一天换手一遍半以上,波动与反转风险都大',d.turnover,[S,['换手倍','turnover'],V,CH,['量比','vr']]],
+  ['yd','异动榜','量比≥2.5且OI24h≥3%:量与持仓同动',d.yidong,[S,P,['量比','vr'],['OI24h%','oi24h',1,v=>pct(v)],['RS%','rs',1,v=>pct(v)],CH,V,['阶段','stage',0,v=>v]]],
+  ['deep','深跌临界','距近13天高点回撤≥60%,按OI回流排序;观察名单不是抄底信号',d.deep,[S,P,['距高点%','dist_hi',1,v=>pct(v)],['距低点%','dist_lo',1,v=>pct(v)],CH,['量比','vr'],['OI6h%','oi6h',1,v=>pct(v)],['OI24h%','oi24h',1,v=>pct(v)]]],
+  ['watch','大盘盯盘','BTC/ETH 多周期涨跌、OI、费率与24h区间位置',d.watch,[S,P,CH,['4h%','chg4h',1,v=>pct(v)],['1h%','chg1h',1,v=>pct(v)],['OI6h%','oi6h',1,v=>pct(v)],['OI24h%','oi24h',1,v=>pct(v)],F,['区间位置%','range_pos'],['状态','state',0,v=>v]]],
+  ['ma','多周期MA200','成交额前25距1h/4h MA200位置,正=上方负=下方',d.ma_board,[S,P,['1h MA200%','d_ma200_1h',1,v=>pct(v)],['4h MA200%','d_ma200_4h',1,v=>pct(v)],CH,['RSI','rsi']]],
+  ['steady','稳步上涨','48h涨≥10%、最大回撤≤8%、站上1hMA200:慢牛不深调',d.steady,[S,P,CH,['48h%','chg48',1,v=>pct(v)],['48h最大回撤%','maxdd48',1,v=>pct(v)],['阳线占比%','yang48'],V]],
+  ['burst','爆发候选','4h MA200定方向+RSI顺势+OI6h≥3%,候选清单不是入场信号',d.burst,[S,['方向','side',0,v=>v],P,['距4hMA200%','d_ma200_4h',1,v=>pct(v)],['RSI','rsi'],['OI6h%','oi6h',1,v=>pct(v)],CH,['量比','vr'],['理由','reason',0,v=>v]]],
+  ['stamp','踩踏预警','费率极端(|费率|≥0.05%)且OI 1h开始减仓:拥挤一侧挤仓风险',d.stampede,[S,P,F,['OI1h%','oi1h',1,v=>pct(v)],CH,['标签','tag',0,v=>v]]]];
  document.getElementById('nav').innerHTML=B.map(b=>
   `<a href="#${b[0]}">${b[1].split('（')[0]}<i>${(b[3]||[]).length}</i></a>`).join('');
  document.getElementById('app').innerHTML=B.map(b=>
