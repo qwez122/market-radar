@@ -11,6 +11,34 @@ from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+def _load_dotenv():
+    """Botkeep 等平台把 Environment 变量经 .env 文件交付而非注入进程环境，
+    启动时解析 app.py 同目录及上级目录的 .env 填入 os.environ。
+    已存在的真实环境变量优先，不覆盖；解析失败静默跳过。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, ".env"),
+                 os.path.join(os.path.dirname(here), ".env")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, _, val = line.partition("=")
+            key, val = key.strip(), val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+
+_load_dotenv()
+
 BN = "https://www.binance.com"
 UA = {"User-Agent": "market-radar/2.1"}
 EXCLUDE = {"USDC","DAI","FDUSD","USDE","USD1","TUSD","FRAX","USDP","GUSD","BUSD",
