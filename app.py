@@ -192,14 +192,16 @@ def gold():
         return None
 
 # ---- 信号推送（合并自 signal-pusher：两段式质量扫描，宁缺毋滥）----
-# 一段候选：成交额前50，5m/15m 八线粘合后大实体突破全部8线，RVOL>=1.5，时效<=6h。
-# 二段确认全满足才推TG：站稳8线簇外+发散+OI突破以来跟进>=3%
+# 一段形态候选立即推TG（2026-12-29用户：形态直接推，OI来了再继续推）：
+# 成交额前50，5m/15m 八线粘合后大实体突破全部8线，RVOL>=1.5，时效<=6h，
+# 标注未确认/OI待跟进，形态标准不降。
+# 二段确认再推TG：站稳8线簇外+发散+OI突破以来跟进>=3%
 # （顺BTC下行空单OI有序下降>=-10%也可）+顺BTC大势（逆势需OI>=8%）+费率不拥挤。
 # 另加OI启动规则（2026-12-29用户要求，AGT式结构完好等OI启动）：
 # 1h已收盘>全部8线 + OI 1h涨>=5% + 价格1h同步上涨 + 24h成交额>=$2M
 # + 费率不拥挤，同币6h去重，标注OI启动/价格/OI%/结构位，不带止盈。
 # TG_TOKEN/TG_CHAT_ID 环境变量读，没设则整轮跳过扫描（省CPU）不报错；
-# TG_DRY_RUN=1 时只打印不推。去重：同币+周期+方向 6h 一次。
+# TG_DRY_RUN=1 时只打印不推。去重：同币+周期+方向+阶段 6h 一次（候选/确认分开）。
 SIG_CST = timezone(timedelta(hours=8))
 SIG_RVOL_MIN = 1.5
 SIG_OI_FOLLOW_MIN = 3.0
@@ -553,10 +555,23 @@ def sig_send_tg(token, chat_id, text):
         return json.load(r).get("ok", False)
 
 
+def sig_format_candidate(p):
+    oi = "n/a" if p.get("oi_since") is None else f"{p['oi_since']:+.2f}%"
+    fund = "n/a" if p.get("funding") is None else f"{p['funding']:+.3%}"
+    return (
+        f"【形态候选·未确认】{disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
+        f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
+        f"现价 {p['price']:.6g}\n"
+        f"量比 {p['rvol']:.2f}x | OI突破以来 {oi}（待跟进，确认需站稳发散+OI>=3%）"
+        f" | 费率 {fund}\n"
+        f"BTC大势 {p['trend']}\n"
+        f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
+    )
+
 def sig_format_signal(p):
     oi_1h = "n/a" if p["oi_1h"] is None else f"{p['oi_1h']:+.2f}%"
     return (
-        f"八线共振 {disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
+        f"【确认】八线共振 {disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
         f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {p['oi_since']:+.2f}% "
@@ -590,7 +605,8 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     trend = sig_btc_trend()
     universe = sig_universe(topn)
     sig_log(f"母集前{len(universe)} | 5m/15m | 时效<={hours}h | BTC大势:{trend}")
-    funnel = {"events": 0, "rvol": 0, "standing": 0, "oi": 0, "passed": 0}
+    funnel = {"events": 0, "rvol": 0, "standing": 0, "oi": 0, "passed": 0,
+              "candidate": 0}
     passed, oi_cache, funding_cache = [], {}, {}
     for bar in ("5m", "15m"):
         for symbol in universe:            # 串行，不加并发
@@ -610,25 +626,45 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 rv = sig_rvol_at(klines, idx)
                 if rv is None or rv < SIG_RVOL_MIN: continue
                 funnel["rvol"] += 1
-                ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
-                if not ok: continue
-                if not (e["confirmed"] or
-                        sig_diverged_now(lines, latest, e["dir"], bar)):
-                    continue
-                funnel["standing"] += 1
+                # 一段形态候选：标准全过（粘合大实体破8线+RVOL+时效）即入列，
+                # 二段确认不过也推候选；确认过了只推确认（信息超集，不重复推）。
+                latest0 = len(klines) - 2
+                cl0 = sig_cluster(lines, latest0)
+                inval0 = None
+                if cl0:
+                    inval0 = cl0[0] if e["dir"] == "多" else cl0[1]
                 if symbol not in oi_cache:
                     try: oi_cache[symbol] = sig_oi_follow(symbol, e["ts"])
                     except Exception as ex:
                         oi_cache[symbol] = (None, None)
                         sig_log(f"OI失败 {disp(symbol)}: {ex}")
                 oi_since, oi_1h = oi_cache[symbol]
-                if oi_since is None: continue
+                pct0 = SIG_FUNDING.get(symbol)
+                cand = {
+                    "stage": "candidate", "symbol": symbol, "bar": bar,
+                    "dir": e["dir"], "kind": e["kind"], "ts": e["ts"],
+                    "break_price": e["price"],
+                    "price": klines[latest0]["c"], "rvol": rv,
+                    "oi_since": oi_since, "oi_1h": oi_1h,
+                    "funding": pct0/100 if pct0 is not None else None,
+                    "inval": inval0 if inval0 is not None else e["price"],
+                    "trend": trend, "counter": False}
+                ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
+                if not ok or not (e["confirmed"] or
+                        sig_diverged_now(lines, latest, e["dir"], bar)):
+                    funnel["candidate"] += 1; passed.append(cand); continue
+                funnel["standing"] += 1
+                if oi_since is None:
+                    funnel["candidate"] += 1; passed.append(cand); continue
                 counter = trend not in ("震荡", e["dir"])
+                oi_ok = True
                 if counter:
-                    if oi_since < SIG_OI_EXPLOSIVE: continue
+                    if oi_since < SIG_OI_EXPLOSIVE: oi_ok = False
                 elif e["dir"] == "空" and trend == "空":
-                    if oi_since < SIG_OI_SHORT_DECLINE_MAX: continue
-                elif oi_since < SIG_OI_FOLLOW_MIN: continue
+                    if oi_since < SIG_OI_SHORT_DECLINE_MAX: oi_ok = False
+                elif oi_since < SIG_OI_FOLLOW_MIN: oi_ok = False
+                if not oi_ok:
+                    funnel["candidate"] += 1; passed.append(cand); continue
                 funnel["oi"] += 1
                 if symbol not in funding_cache:
                     pct = SIG_FUNDING.get(symbol)   # 复用 build 本轮费率(%)
@@ -643,10 +679,12 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                             funding_cache[symbol] = None
                 rate = funding_cache[symbol]
                 if rate is None or sig_funding_crowded(symbol, e["dir"], rate):
-                    continue
+                    cand["funding"] = rate
+                    funnel["candidate"] += 1; passed.append(cand); continue
                 funnel["passed"] += 1
                 passed.append({
-                    "symbol": symbol, "bar": bar, "dir": e["dir"],
+                    "stage": "confirm", "symbol": symbol, "bar": bar,
+                    "dir": e["dir"],
                     "kind": e["kind"], "ts": e["ts"],
                     "break_price": e["price"], "price": klines[latest]["c"],
                     "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
@@ -654,7 +692,7 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                     "counter": counter})
     sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
             f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
-            f"费率合格{funnel['passed']}")
+            f"确认{funnel['passed']} | 形态候选{funnel['candidate']}")
     passed.sort(key=lambda x: x["ts"], reverse=True)
     return passed
 
@@ -791,13 +829,20 @@ def signal_scan_and_push(topn=None, dry_run=False):
     for k in [k for k, v in SIG_SENT.items()
               if now-v >= SIG_DEDUPE_HOURS*3600]:
         del SIG_SENT[k]
-    queue = [(f"{p['symbol']}|{p['bar']}|{p['dir']}", sig_format_signal(p))
-             for p in passed]
+    queue = []
+    for p in passed:
+        stage = p.get("stage", "confirm")
+        fmt = sig_format_candidate if stage == "candidate" \
+            else sig_format_signal
+        queue.append((f"{p['symbol']}|{p['bar']}|{p['dir']}|{stage}",
+                      fmt(p)))
     queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p))
               for p in oi_passed]
     sent = 0
     for key, msg in queue:
-        if key in SIG_SENT:
+        legacy = key.rsplit("|", 1)[0]
+        if key in SIG_SENT or (key.endswith("|confirm")
+                               and legacy in SIG_SENT):
             sig_log(f"去重跳过 {key}"); continue
         if dry_run:
             sig_log(f"[dry-run] 会推:\n{msg}"); continue
