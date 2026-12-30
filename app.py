@@ -226,6 +226,24 @@ SIG_UNIVERSE = []      # build() 每轮写入的成交额前50 [(raw, vol)]，�
 SIG_FUNDING = {}       # build() 写入的 {raw: 费率%}，候选查费率复用
 SIG_OI_POOL = []       # build() 候选池 [{raw,vol,oi1h,oi,funding_pct}]，OI启动预筛复用
 SIG_SENT = {}          # 去重状态 {key: ts}，另落盘 best-effort
+# ---- 2026-12-30 MAGMA复盘三改进（用户批准）----
+# 1) 量突变入池：成交额前50外，24h量>=自身前6日均值4倍的币额外入形态母集
+SIG_SURGE_VR_MIN = 4.0        # 量突变倍数下限（近24h/前6日均值）
+SIG_SURGE_VOL_MIN = 8_000_000 # 近24h成交额绝对下限$（防低量基数虚高）
+SIG_SURGE_BASE_MIN = 400_000  # 前6日均成交额下限$（基数太小不算突变）
+SIG_SURGE_PRESELECT = 40      # 前50外按成交额预选上限（控制请求量）
+SIG_SURGE_MAX = 20            # 额外入池上限
+# 2) 逼空结构：费率极端+空头拥挤+OI涨+价涨，单独标记（区别于多头拥挤扣分）
+SIG_SQUEEZE_FUNDING_MIN = 0.10  # 费率下限 %/8h（MAGMA峰值0.33%）
+SIG_SQUEEZE_LONG_MAX = 40.0     # 全网多头占比上限%（空头拥挤）
+SIG_SQUEEZE_OI6H_MIN = 10.0     # OI 6h涨幅下限%（或24h>=25%）
+SIG_SQUEEZE_OI24H_MIN = 25.0
+SIG_SQUEEZE_CHG_MIN = 15.0      # 价格24h涨幅下限%
+SIG_SQUEEZE_VOL_MIN = 5_000_000 # 24h成交额下限$
+SIG_SQUEEZE_PRESELECT = 15
+# 3) 上币公告：Upbit/Bithumb/Binance公开接口，命中已有永续推【上币催化】
+SIG_LISTING_MAX_AGE_H = 24      # 只推24h内公告（有时间的源）
+SIG_TICKS = []        # build() 写入全市场 ticks [{raw,vol,chg,price}] 按量降序
 
 def sig_log(*a):
     print(f"[signal {datetime.now(SIG_CST):%H:%M:%S}]", *a, flush=True)
@@ -254,7 +272,8 @@ def sig_fetch_klines(symbol, bar, limit=300, warmup=200):
     rows = bn_get("/fapi/v1/klines",
                   {"symbol": symbol, "interval": bar, "limit": str(total)})
     ks = [{"ts": int(r[0]), "o": float(r[1]), "h": float(r[2]),
-           "l": float(r[3]), "c": float(r[4]), "vol": float(r[5])}
+           "l": float(r[3]), "c": float(r[4]), "vol": float(r[5]),
+           "volq": float(r[7])}
           for r in rows]
     ks.sort(key=lambda x: x["ts"])
     return ks
@@ -564,8 +583,9 @@ def sig_format_candidate(p):
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {oi}（待跟进，确认需站稳发散+OI>=3%）"
         f" | 费率 {fund}\n"
-        f"BTC大势 {p['trend']}\n"
-        f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
+        f"BTC大势 {p['trend']}"
+        + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
+        + f"\n失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
     )
 
 def sig_format_signal(p):
@@ -576,7 +596,9 @@ def sig_format_signal(p):
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {p['oi_since']:+.2f}% "
         f"(1h {oi_1h}) | 费率 {p['funding']:+.3%}\n"
-        f"BTC大势 {p['trend']}{'（逆势，OI爆发级）' if p['counter'] else ''}\n"
+        f"BTC大势 {p['trend']}{'（逆势，OI爆发级）' if p['counter'] else ''}"
+        + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
+        + "\n"
         f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
     )
 
@@ -601,10 +623,240 @@ def sig_universe(topn):
     out.sort(key=lambda x: x[1], reverse=True)
     return [s for s, _ in out[:topn]]
 
+def sig_perps():
+    if PERPS["set"] is None:
+        info = sig_call(bn_get, "/fapi/v1/exchangeInfo")
+        PERPS["set"] = {x["symbol"] for x in info["symbols"]
+                        if x.get("contractType") == "PERPETUAL"
+                        and x.get("status") == "TRADING"
+                        and x.get("marginAsset") == "USDT"}
+        PERPS["ts"] = time.time()
+    return PERPS["set"]
+
+def sig_ticks():
+    """全市场 ticks（量>=2M，量降序）。优先复用 build() 本轮，独立干跑才拉。"""
+    if SIG_TICKS:
+        return SIG_TICKS
+    perps = sig_perps(); out = []
+    for t in sig_call(bn_get, "/fapi/v1/ticker/24hr"):
+        sym = t.get("symbol", "")
+        if sym not in perps or sym[:-4] in EXCLUDE: continue
+        try:
+            vol = float(t["quoteVolume"])
+            if vol < 2_000_000: continue
+            out.append({"raw": sym, "vol": vol,
+                        "chg": float(t["priceChangePercent"]),
+                        "price": float(t["lastPrice"])})
+        except (KeyError, ValueError, TypeError): continue
+    out.sort(key=lambda x: x["vol"], reverse=True)
+    return out
+
+def sig_vol_surge_judge(last24, prev_daily_avg):
+    """纯判定：量突变倍数，过门槛返回倍数否则 None。"""
+    if not prev_daily_avg or prev_daily_avg < SIG_SURGE_BASE_MIN:
+        return None
+    if last24 < SIG_SURGE_VOL_MIN:
+        return None
+    vr = last24 / prev_daily_avg
+    return vr if vr >= SIG_SURGE_VR_MIN else None
+
+def sig_volume_surge(base_universe):
+    """量突变入池：前50外按量预选40个，拉1h量算近24h/前6日均值，
+    >=4倍且绝对量兜底的额外入池（上限20）。返回 {symbol: 倍数}。"""
+    base = set(base_universe)
+    pre = [t for t in sig_ticks() if t["raw"] not in base][:SIG_SURGE_PRESELECT]
+    out = {}
+    for t in pre:                       # 串行，bn_get 全局限速
+        sym = t["raw"]
+        try:
+            ks = sig_call(sig_fetch_klines, sym, "1h", 192, warmup=0)
+        except Exception as e:
+            sig_log(f"量突变跳过 {disp(sym)}: {e}"); continue
+        qv = [k.get("volq") or 0 for k in ks]
+        if len(qv) < 168: continue
+        last24 = sum(qv[-24:])
+        prev = [sum(qv[-24*(i+1):-24*i]) for i in range(1, 7)]
+        vr = sig_vol_surge_judge(last24, sum(prev)/6)
+        if vr: out[sym] = vr
+    out = dict(sorted(out.items(), key=lambda x: -x[1])[:SIG_SURGE_MAX])
+    sig_log(f"量突变入池 预选{len(pre)} 合格{len(out)}"
+            + (": " + ", ".join(f"{disp(k)} {v:.1f}x" for k, v in out.items())
+               if out else ""))
+    return out
+
+def sig_squeeze_judge(funding_pct, long_pct, oi6h, oi24h, chg24):
+    """纯判定逼空：费率极端+空头拥挤+OI涨+价涨。
+    与多头拥挤扣分区分：这里多头占比低，费率高是空头付的逼空燃料。"""
+    if funding_pct is None or funding_pct < SIG_SQUEEZE_FUNDING_MIN:
+        return False
+    if long_pct is None or long_pct > SIG_SQUEEZE_LONG_MAX:
+        return False
+    if chg24 is None or chg24 < SIG_SQUEEZE_CHG_MIN:
+        return False
+    return (oi6h is not None and oi6h >= SIG_SQUEEZE_OI6H_MIN) or \
+           (oi24h is not None and oi24h >= SIG_SQUEEZE_OI24H_MIN)
+
+def sig_format_squeeze(p):
+    return (
+        f"【逼空进行中】{disp(p['symbol'])} 现价 {p['price']:.6g} "
+        f"24h {p['chg24']:+.1f}%\n"
+        f"费率 {p['funding']:+.3f}%/8h | 全网多头 {p['long_pct']:.1f}%"
+        f"（空头拥挤）| OI 6h {p['oi6h']:+.1f}% 24h {p['oi24h']:+.1f}%\n"
+        f"24h成交额 ${p['vol']/1e6:.1f}M | 空头平仓在推价格，不摸顶做空"
+    )
+
+def sig_squeeze_scan():
+    """逼空扫描：费率>=0.1%/8h+量>=5M+24h涨>=15%预选，再查多空比与OI。"""
+    ticks = {t["raw"]: t for t in sig_ticks()}
+    funding = dict(SIG_FUNDING)
+    if not funding:                     # 独立干跑无 build 数据才拉
+        try:
+            for p in sig_call(bn_get, "/fapi/v1/premiumIndex"):
+                funding[p["symbol"]] = float(p["lastFundingRate"])*100
+        except Exception as e:
+            sig_log(f"逼空费率拉取失败: {e}"); return []
+    pre = [sym for sym, f in funding.items()
+           if f >= SIG_SQUEEZE_FUNDING_MIN and sym in ticks
+           and ticks[sym]["vol"] >= SIG_SQUEEZE_VOL_MIN
+           and ticks[sym]["chg"] >= SIG_SQUEEZE_CHG_MIN]
+    pre.sort(key=lambda x: -funding[x])
+    pre = pre[:SIG_SQUEEZE_PRESELECT]
+    passed = []
+    for sym in pre:                     # 串行
+        try:
+            rows = sig_call(bn_get, "/futures/data/globalLongShortAccountRatio",
+                            {"symbol": sym, "period": "1h", "limit": "2"})
+            long_pct = float(rows[-1]["longAccount"])*100 if rows else None
+            oi = sig_call(sig_oi_history, sym, "1h", 25)
+            oi6h = (oi[-1]["oi"]/oi[-7]["oi"]-1)*100 \
+                if len(oi) >= 7 and oi[-7]["oi"] else None
+            oi24h = (oi[-1]["oi"]/oi[0]["oi"]-1)*100 \
+                if len(oi) >= 2 and oi[0]["oi"] else None
+        except Exception as e:
+            sig_log(f"逼空跳过 {disp(sym)}: {e}"); continue
+        t = ticks[sym]
+        if sig_squeeze_judge(funding[sym], long_pct, oi6h, oi24h, t["chg"]):
+            passed.append({"symbol": sym, "price": t["price"],
+                           "chg24": t["chg"], "funding": funding[sym],
+                           "long_pct": long_pct, "oi6h": oi6h or 0,
+                           "oi24h": oi24h or 0, "vol": t["vol"]})
+    sig_log(f"逼空预筛{len(pre)} 合格{len(passed)}")
+    return passed
+
+def _listing_tickers(title):
+    """公告标题括号内币种，如 Market Support for Magma Finance(MAGMA)。"""
+    import re as _re
+    return [x for x in _re.findall(r"\(([A-Z0-9]{2,15})\)", title or "")
+            if x not in ("BTC", "USDT", "KRW", "USD")]
+
+def _listing_match(base):
+    """币种命中币安已有永续返回 symbol，否则 None。"""
+    perps = sig_perps()
+    for cand in (f"{base}USDT", f"1000{base}USDT"):
+        if cand in perps: return cand
+    return None
+
+def _listing_get_json(url):
+    """公告源单次抓取（不重试，避免429退避拖慢信号扫描）；
+    Upbit需Accept-Language: en才返回英文标题。"""
+    _throttle()
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0", "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def sig_listing_scan():
+    """上币公告监控：Upbit/Bithumb/Binance 公开接口（免key）。
+    每源首次运行只建基线不推（防旧公告刷屏）；之后新公告命中已有
+    永续才返回。单源失败只跳过该源，不影响主雷达与信号扫描。"""
+    import re as _re
+    sources = []
+    try:  # Upbit 官方公告接口（category=trade）
+        d = _listing_get_json("https://api-manager.upbit.com/api/v1/"
+                     "announcements?os=web&page=1&per_page=20&category=trade")
+        items = []
+        for n in d.get("data", {}).get("notices", []):
+            if not (n.get("title") or "").startswith("Market Support for"):
+                continue
+            ts = None
+            try:
+                ts = datetime.fromisoformat(
+                    n["first_listed_at"]).timestamp()
+            except Exception: pass
+            items.append({"id": str(n["id"]), "title": n["title"], "ts": ts})
+        sources.append(("Upbit", items))
+    except Exception as e:
+        sig_log(f"上币公告 Upbit 抓取失败（跳过）: {e}")
+    try:  # Bithumb 官方 notices API，category=마켓 추가（市场新增）
+        d = _listing_get_json("https://api.bithumb.com/v1/notices?count=30")
+        items = []
+        for n in d if isinstance(d, list) else []:
+            if "마켓 추가" not in (n.get("categories") or []): continue
+            ts = None
+            try:  # published_at 为 KST
+                ts = datetime.strptime(n["published_at"], "%Y-%m-%d %H:%M:%S")\
+                    .replace(tzinfo=timezone(timedelta(hours=9))).timestamp()
+            except Exception: pass
+            items.append({"id": n.get("pc_url") or n["title"],
+                          "title": n["title"], "ts": ts})
+        sources.append(("Bithumb", items))
+    except Exception as e:
+        sig_log(f"上币公告 Bithumb 抓取失败（跳过）: {e}")
+    try:  # Binance 公告 catalogId=48（新币上线），无发布时间靠基线+id去重
+        d = _listing_get_json("https://www.binance.com/bapi/composite/v1/"
+                     "public/cms/article/catalog/list/query"
+                     "?catalogId=48&pageNo=1&pageSize=20")
+        items = []
+        for a in d.get("data", {}).get("articles", []):
+            title = a.get("title") or ""
+            if not _re.search(r"Will List|Adds .*Trading Pairs|"
+                              r"Futures Will Launch", title):
+                continue
+            items.append({"id": str(a["id"]), "title": title, "ts": None})
+        sources.append(("Binance", items))
+    except Exception as e:
+        sig_log(f"上币公告 Binance 抓取失败（跳过）: {e}")
+    now = time.time(); out = []
+    for exchange, items in sources:
+        marker = f"listing-seen|{exchange}"
+        if marker not in SIG_SENT:      # 首次：建基线，旧公告不推
+            SIG_SENT[marker] = now
+            for it in items:
+                SIG_SENT[f"listing|{exchange}|{it['id']}"] = now
+            sig_log(f"上币公告 {exchange} 首次建基线 {len(items)} 条，不推旧公告")
+            continue
+        for it in items:
+            key = f"listing|{exchange}|{it['id']}"
+            if key in SIG_SENT: continue
+            SIG_SENT[key] = now         # 先记已见，防重复推
+            if it["ts"] and now - it["ts"] > SIG_LISTING_MAX_AGE_H*3600:
+                continue
+            for base in _listing_tickers(it["title"]):
+                sym = _listing_match(base)
+                if sym:
+                    out.append({"exchange": exchange, "symbol": sym,
+                                "base": base, "title": it["title"],
+                                "ts": it["ts"] or now, "id": it["id"]})
+    sig_log(f"上币公告新命中 {len(out)} 个")
+    return out
+
+def sig_format_listing(p):
+    when = datetime.fromtimestamp(p["ts"], SIG_CST).strftime("%m-%d %H:%M")
+    return (f"【上币催化】{p['exchange']} 上币公告 {disp(p['symbol'])}"
+            f"（币安永续已有）\n公告时间 {when} CST\n{p['title'][:120]}")
+
+
 def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     trend = sig_btc_trend()
     universe = sig_universe(topn)
-    sig_log(f"母集前{len(universe)} | 5m/15m | 时效<={hours}h | BTC大势:{trend}")
+    try:
+        surge = sig_volume_surge(universe)   # 量突变额外入池（标准不变）
+    except Exception as e:
+        surge = {}; sig_log(f"量突变入池失败（跳过）: {e}")
+    universe = universe + [x for x in surge if x not in universe]
+    sig_log(f"母集前{len(universe)-len(surge)}+量突变{len(surge)} "
+            f"| 5m/15m | 时效<={hours}h | BTC大势:{trend}")
     funnel = {"events": 0, "rvol": 0, "standing": 0, "oi": 0, "passed": 0,
               "candidate": 0}
     passed, oi_cache, funding_cache = [], {}, {}
@@ -648,7 +900,8 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                     "oi_since": oi_since, "oi_1h": oi_1h,
                     "funding": pct0/100 if pct0 is not None else None,
                     "inval": inval0 if inval0 is not None else e["price"],
-                    "trend": trend, "counter": False}
+                    "trend": trend, "counter": False,
+                    "vol_surge": surge.get(symbol)}
                 ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
                 if not ok or not (e["confirmed"] or
                         sig_diverged_now(lines, latest, e["dir"], bar)):
@@ -689,7 +942,7 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                     "break_price": e["price"], "price": klines[latest]["c"],
                     "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
                     "funding": rate, "inval": inval, "trend": trend,
-                    "counter": counter})
+                    "counter": counter, "vol_surge": surge.get(symbol)})
     sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
             f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
             f"确认{funnel['passed']} | 形态候选{funnel['candidate']}")
@@ -820,15 +1073,26 @@ def signal_scan_and_push(topn=None, dry_run=False):
         return 0
     if topn is None:
         topn = int(os.environ.get("SIGNAL_TOP_N", "50"))
-    passed = sig_scan(topn=topn)
-    oi_passed = sig_oi_start_scan(topn=topn)
-    if not passed and not oi_passed:
-        sig_log("无合格信号，不推。"); return 0
-    _sig_load_state()
+    _sig_load_state()                   # 公告基线/去重需先载入
     now = time.time()
     for k in [k for k, v in SIG_SENT.items()
-              if now-v >= SIG_DEDUPE_HOURS*3600]:
+              if now-v >= (30*86400 if k.startswith("listing")
+                           else SIG_DEDUPE_HOURS*3600)]:
         del SIG_SENT[k]
+    passed = sig_scan(topn=topn)
+    oi_passed = sig_oi_start_scan(topn=topn)
+    try:
+        squeeze = sig_squeeze_scan()    # 逼空单独标记，失败不影响其余
+    except Exception as e:
+        squeeze = []; sig_log(f"逼空扫描失败（跳过）: {e}")
+    try:
+        listings = sig_listing_scan()   # 上币公告，失败不影响其余
+    except Exception as e:
+        listings = []; sig_log(f"上币公告扫描失败（跳过）: {e}")
+    if not passed and not oi_passed and not squeeze and not listings:
+        sig_log("无合格信号，不推。")
+        if not dry_run: _sig_save_state()   # 保存公告基线
+        return 0
     queue = []
     for p in passed:
         stage = p.get("stage", "confirm")
@@ -838,6 +1102,10 @@ def signal_scan_and_push(topn=None, dry_run=False):
                       fmt(p)))
     queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p))
               for p in oi_passed]
+    queue += [(f"{p['symbol']}|逼空", sig_format_squeeze(p))
+              for p in squeeze]
+    queue += [(f"listing-push|{p['exchange']}|{p['id']}|{p['symbol']}",
+               sig_format_listing(p)) for p in listings]
     sent = 0
     for key, msg in queue:
         legacy = key.rsplit("|", 1)[0]
@@ -853,7 +1121,7 @@ def signal_scan_and_push(topn=None, dry_run=False):
                 sig_log(f"TG 返回非 ok {key}")
         except Exception as e:
             sig_log(f"TG 推送失败 {key}: {e}")
-    if not dry_run and sent:
+    if not dry_run:
         _sig_save_state()
     return sent
 
@@ -980,6 +1248,10 @@ def build():
                        sorted(ticks, key=lambda x: x["vol"], reverse=True)
                        if t["vol"] >= 10_000_000][:50]
     SIG_FUNDING.clear(); SIG_FUNDING.update(funding)
+    SIG_TICKS[:] = [{"raw": t["raw"], "vol": t["vol"], "chg": t["chg"],
+                     "price": t["price"]}
+                    for t in sorted(ticks, key=lambda x: x["vol"],
+                                    reverse=True)]
     by_raw = {t["raw"]: t for t in ticks}
     btc_chg = by_raw.get("BTCUSDT",{}).get("chg",0) or 0
     # 候选池：成交额前60 + 涨幅前15 + 跌幅前10，去重≤80，只对池内拉K线/OI
