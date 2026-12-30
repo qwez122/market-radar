@@ -114,6 +114,7 @@ const NAV = [
   ["fib", "61.8%回踩"],
   ["cost", "主力成本"],
   ["fund", "资金推动"],
+  ["nefr", "负费率上涨"],
   ["oi", "OI领先"],
   ["ignite", "刚起爆"],
   ["down", "刚向下起爆"],
@@ -355,6 +356,28 @@ export default function Page() {
             { key: "score", label: "评分" },
             { key: "tier", label: "档位", render: (r) => <span className={r.tier === "强" ? "up" : "warn"}>{r.tier}</span> },
             { key: "stage", label: "阶段" },
+          ]}
+        />
+
+        <h2 id="nefr">负费率上涨 <em>CoinGlass 币安负费率，且价格在涨</em></h2>
+        <p className="note">
+          {data.negFundingRiseNote || "资金费率取 CoinGlass 上币安 USDT 永续，费率小于 0；价格上涨看 24h 涨跌幅大于 0。CoinGlass 资金费率页本身不标涨跌周期，所以用 24 小时。"}
+          {data.negFundingRiseUpdatedAt ? ` 更新 ${data.negFundingRiseUpdatedAt}（UTC+8）。` : ""}
+          只保留本雷达覆盖的币安 USDT 永续。仅供参考，不构成投资建议。
+        </p>
+        {data.negFundingRiseError ? <p className="note warn">CoinGlass 数据异常：{data.negFundingRiseError}</p> : null}
+        <Table
+          rows={filtered(data.negFundingRise || [])}
+          empty={data.negFundingRiseError ? `CoinGlass 暂不可用：${data.negFundingRiseError}` : "本轮无负费率且 24h 上涨的币"}
+          columns={[
+            { key: "symbol", label: "币种", left: true, render: (r) => <b>{r.symbol}</b> },
+            { key: "last", label: "现价", render: (r) => fmtPx(r.last) },
+            { key: "fundingCg", label: "CoinGlass费率", render: (r) => <span className="down">{fmtPct(r.fundingCg, 4)}</span> },
+            { key: "intervalHours", label: "结算周期", render: (r) => (r.intervalHours == null ? "—" : `${fmtNum(r.intervalHours, 0)}h`) },
+            { key: "chg24Cg", label: "CoinGlass 24h", render: (r) => <Pct v={r.chg24Cg} /> },
+            { key: "chg24", label: "币安 24h", render: (r) => <Pct v={r.chg24} /> },
+            { key: "funding8h", label: "币安费率对照", render: (r) => fmtPct(r.funding8h, 4) },
+            { key: "qVol", label: "成交额", render: (r) => fmtVol(r.qVol) },
           ]}
         />
 
@@ -648,7 +671,7 @@ export default function Page() {
           {(data.gaps || []).map((g) => <li key={g}>{g}</li>)}
         </ul>
         <div className="foot">
-          数据源：币安 U 本位公开接口、Hyperliquid、Yahoo Finance（GC=F / NQ=F）、CFTC、CoinPaprika。
+          数据源：币安 U 本位公开接口、CoinGlass 公开页资金费率与 24h 涨跌幅、Hyperliquid、Yahoo Finance（GC=F / NQ=F）、CFTC、CoinPaprika。
           页面每 5 分钟向本站接口取一次最新计算结果。均线形态本身无超额收益；所有指标仅供参考，不构成投资建议。
         </div>
       </div>
