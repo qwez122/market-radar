@@ -193,7 +193,8 @@ def gold():
 
 # ---- 信号推送（合并自 signal-pusher：两段式质量扫描，宁缺毋滥）----
 # 一段形态候选立即推TG（2026-12-29用户：形态直接推，OI来了再继续推）：
-# 成交额前50，5m/15m 八线粘合后大实体突破全部8线，RVOL>=1.5，时效<=6h，
+# 全市场永续（2026-12-30扩：RED低量突破漏报），5m/15m 八线粘合后大实体
+# 突破全部8线，RVOL>=1.5，时效<=6h，24h量<200万标【低量形态·未确认】，
 # 标注未确认/OI待跟进，形态标准不降。
 # 二段确认再推TG：站稳8线簇外+发散+OI突破以来跟进>=3%
 # （顺BTC下行空单OI有序下降>=-10%也可）+顺BTC大势（逆势需OI>=8%）+费率不拥挤。
@@ -216,7 +217,7 @@ SIG_SLOW = ["ema60", "ma60", "ema122", "ma200", "ema200"]
 SIG_ALL = SIG_FAST + SIG_SLOW
 SIG_BAR_MIN = {"5m": 5, "15m": 15}
 SIG_CFG = {"limit": 300, "squeeze_window": 24, "squeeze_spread": 0.012,
-           "squeeze_slope": 0.008, "body_mult": 1.5, "spread_body_mult": 2.0,
+           "squeeze_slope": 0.008, "body_mult": 1.5, "spread_body_mult": 1.5,
            "vol_mult": 0, "confirm_bars": 8, "confirm_sep": 0.003,
            "second_leg_window": 40, "cooldown_bars": 48}
 SIG_OI_START_MIN = 5.0         # OI启动：OI 1h涨幅下限%
@@ -241,6 +242,9 @@ SIG_SQUEEZE_OI24H_MIN = 25.0
 SIG_SQUEEZE_CHG_MIN = 15.0      # 价格24h涨幅下限%
 SIG_SQUEEZE_VOL_MIN = 5_000_000 # 24h成交额下限$
 SIG_SQUEEZE_PRESELECT = 15
+SIG_SQUEEZE_NEG_FUNDING_MAX = -0.10  # 负费率镜像（RED -1.57%）：空头付费逼空
+SIG_LOW_VOL = 2_000_000              # 形态候选低量标注线（24h成交额$）
+SIG_CAND_FRESH_MIN = 75              # 候选只推75min内新形态（防全市场6h积压刷屏；确认仍6h）
 # 3) 上币公告：Upbit/Bithumb/Binance公开接口，命中已有永续推【上币催化】
 SIG_LISTING_MAX_AGE_H = 24      # 只推24h内公告（有时间的源）
 SIG_TICKS = []        # build() 写入全市场 ticks [{raw,vol,chg,price}] 按量降序
@@ -358,7 +362,8 @@ def sig_detect(klines, bar):
     last_ign = {"多": -10 ** 9, "空": -10 ** 9}
 
     def squeezed(i):
-        for j in range(i - W + 1, i + 1):
+        # 近8根线簇收紧即算粘合（原24根全过太严，RED式渐进收敛漏报）
+        for j in range(i - min(W, 8) + 1, i + 1):
             sp = sig_spread_at(lines, j, closes[j])
             if sp is None or sp >= sq_spread:
                 return False
@@ -578,7 +583,10 @@ def sig_format_candidate(p):
     oi = "n/a" if p.get("oi_since") is None else f"{p['oi_since']:+.2f}%"
     fund = "n/a" if p.get("funding") is None else f"{p['funding']:+.3%}"
     return (
-        f"【形态候选·未确认】{disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
+        f"{'【低量形态·未确认】' if p.get('low_vol') else '【形态候选·未确认】'}"
+        f"{disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}"
+        + (f" | 24h量${p['vol24']/1e6:.2f}M" if p.get('low_vol') else "")
+        + "\n"
         f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {oi}（待跟进，确认需站稳发散+OI>=3%）"
@@ -591,7 +599,10 @@ def sig_format_candidate(p):
 def sig_format_signal(p):
     oi_1h = "n/a" if p["oi_1h"] is None else f"{p['oi_1h']:+.2f}%"
     return (
-        f"【确认】八线共振 {disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}\n"
+        f"{'【确认·低量】' if p.get('low_vol') else '【确认】'}八线共振 "
+        f"{disp(p['symbol'])} {p['bar']} {p['dir']}头{p['kind']}"
+        + (f" | 24h量${p['vol24']/1e6:.2f}M" if p.get('low_vol') else "")
+        + "\n"
         f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {p['oi_since']:+.2f}% "
@@ -685,23 +696,30 @@ def sig_volume_surge(base_universe):
     return out
 
 def sig_squeeze_judge(funding_pct, long_pct, oi6h, oi24h, chg24):
-    """纯判定逼空：费率极端+空头拥挤+OI涨+价涨。
-    与多头拥挤扣分区分：这里多头占比低，费率高是空头付的逼空燃料。"""
-    if funding_pct is None or funding_pct < SIG_SQUEEZE_FUNDING_MIN:
+    """纯判定逼空，返回 'pos'/'neg'/False。
+    pos：费率极端正+多头占比低（空头拥挤，MAGMA式）；
+    neg：费率极端负、空头付费（RED式，不要求多头占比低）。"""
+    if funding_pct is None or chg24 is None or chg24 < SIG_SQUEEZE_CHG_MIN:
         return False
-    if long_pct is None or long_pct > SIG_SQUEEZE_LONG_MAX:
+    if not ((oi6h is not None and oi6h >= SIG_SQUEEZE_OI6H_MIN) or
+            (oi24h is not None and oi24h >= SIG_SQUEEZE_OI24H_MIN)):
         return False
-    if chg24 is None or chg24 < SIG_SQUEEZE_CHG_MIN:
-        return False
-    return (oi6h is not None and oi6h >= SIG_SQUEEZE_OI6H_MIN) or \
-           (oi24h is not None and oi24h >= SIG_SQUEEZE_OI24H_MIN)
+    if funding_pct >= SIG_SQUEEZE_FUNDING_MIN:
+        return "pos" if (long_pct is not None
+                         and long_pct <= SIG_SQUEEZE_LONG_MAX) else False
+    if funding_pct <= SIG_SQUEEZE_NEG_FUNDING_MAX:
+        return "neg"
+    return False
 
 def sig_format_squeeze(p):
+    neg = p.get("kind") == "neg"
+    crowd = "（负费率，空头付费）" if neg else "（空头拥挤）"
     return (
         f"【逼空进行中】{disp(p['symbol'])} 现价 {p['price']:.6g} "
         f"24h {p['chg24']:+.1f}%\n"
-        f"费率 {p['funding']:+.3f}%/8h | 全网多头 {p['long_pct']:.1f}%"
-        f"（空头拥挤）| OI 6h {p['oi6h']:+.1f}% 24h {p['oi24h']:+.1f}%\n"
+        f"费率 {p['funding']:+.3f}%/{p.get('interval_h', 8)}h | "
+        f"全网多头 {p['long_pct']:.1f}%{crowd} | "
+        f"OI 6h {p['oi6h']:+.1f}% 24h {p['oi24h']:+.1f}%\n"
         f"24h成交额 ${p['vol']/1e6:.1f}M | 空头平仓在推价格，不摸顶做空"
     )
 
@@ -716,10 +734,11 @@ def sig_squeeze_scan():
         except Exception as e:
             sig_log(f"逼空费率拉取失败: {e}"); return []
     pre = [sym for sym, f in funding.items()
-           if f >= SIG_SQUEEZE_FUNDING_MIN and sym in ticks
+           if (f >= SIG_SQUEEZE_FUNDING_MIN
+               or f <= SIG_SQUEEZE_NEG_FUNDING_MAX) and sym in ticks
            and ticks[sym]["vol"] >= SIG_SQUEEZE_VOL_MIN
            and ticks[sym]["chg"] >= SIG_SQUEEZE_CHG_MIN]
-    pre.sort(key=lambda x: -funding[x])
+    pre.sort(key=lambda x: -abs(funding[x]))
     pre = pre[:SIG_SQUEEZE_PRESELECT]
     passed = []
     for sym in pre:                     # 串行
@@ -735,11 +754,22 @@ def sig_squeeze_scan():
         except Exception as e:
             sig_log(f"逼空跳过 {disp(sym)}: {e}"); continue
         t = ticks[sym]
-        if sig_squeeze_judge(funding[sym], long_pct, oi6h, oi24h, t["chg"]):
+        kind = sig_squeeze_judge(funding[sym], long_pct, oi6h, oi24h,
+                                 t["chg"])
+        if kind:
             passed.append({"symbol": sym, "price": t["price"],
                            "chg24": t["chg"], "funding": funding[sym],
-                           "long_pct": long_pct, "oi6h": oi6h or 0,
-                           "oi24h": oi24h or 0, "vol": t["vol"]})
+                           "kind": kind, "long_pct": long_pct,
+                           "oi6h": oi6h or 0, "oi24h": oi24h or 0,
+                           "vol": t["vol"]})
+    if passed:                          # 结算周期（部分币4h）只查一次
+        try:
+            iv = {x["symbol"]: x.get("fundingIntervalHours", 8)
+                  for x in sig_call(bn_get, "/fapi/v1/fundingInfo")}
+            for p in passed:
+                p["interval_h"] = iv.get(p["symbol"], 8)
+        except Exception:
+            pass
     sig_log(f"逼空预筛{len(pre)} 合格{len(passed)}")
     return passed
 
@@ -847,105 +877,146 @@ def sig_format_listing(p):
             f"（币安永续已有）\n公告时间 {when} CST\n{p['title'][:120]}")
 
 
+def sig_all_ticks():
+    """全市场永续 ticks（无成交额门槛，排除稳定/黄金代币），量降序。"""
+    perps = sig_perps(); out = []
+    for t in sig_call(bn_get, "/fapi/v1/ticker/24hr"):
+        sym = t.get("symbol", "")
+        if sym not in perps or sym[:-4] in EXCLUDE: continue
+        try:
+            out.append({"raw": sym, "vol": float(t["quoteVolume"]),
+                        "chg": float(t["priceChangePercent"]),
+                        "price": float(t["lastPrice"])})
+        except (KeyError, ValueError, TypeError): continue
+    out.sort(key=lambda x: x["vol"], reverse=True)
+    return out
+
 def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
+    """全市场形态扫描（2026-12-30扩：低量币突破不再漏）。
+    母集=全部USDT永续（排除稳定/黄金），无量门槛；量突变标注保留。
+    并发6拉5m/15m K线（bn_get全局限速0.25s摊平，防418），
+    只回传命中事件的币，OI/费率确认串行查少数候选。"""
+    t_start = time.time()
     trend = sig_btc_trend()
-    universe = sig_universe(topn)
+    ticks = sig_all_ticks()
+    vol24 = {t["raw"]: t["vol"] for t in ticks}
+    universe = [t["raw"] for t in ticks]
     try:
-        surge = sig_volume_surge(universe)   # 量突变额外入池（标准不变）
+        surge = sig_volume_surge(sig_universe(topn))
     except Exception as e:
         surge = {}; sig_log(f"量突变入池失败（跳过）: {e}")
-    universe = universe + [x for x in surge if x not in universe]
-    sig_log(f"母集前{len(universe)-len(surge)}+量突变{len(surge)} "
+    sig_log(f"母集全市场{len(universe)}（量突变标注{len(surge)}） "
             f"| 5m/15m | 时效<={hours}h | BTC大势:{trend}")
     funnel = {"events": 0, "rvol": 0, "standing": 0, "oi": 0, "passed": 0,
               "candidate": 0}
+    def work(job):
+        symbol, bar = job
+        try:
+            klines = sig_call(sig_fetch_klines, symbol, bar,
+                              SIG_CFG["limit"], warmup=200)
+        except Exception as e:
+            return (symbol, bar, None, None, str(e))
+        if len(klines) < 260:
+            return (symbol, bar, None, None, None)
+        cutoff = klines[-1]["ts"] - hours*3600_000
+        evs = []
+        for e in sig_detect(klines, bar):
+            if e["ts"] < cutoff: continue
+            rv = sig_rvol_at(klines, e["idx"])
+            evs.append((e, rv))
+        if not evs:
+            return (symbol, bar, None, None, None)
+        lines = sig_compute_lines([k["c"] for k in klines])
+        return (symbol, bar, klines, lines, evs)
+    jobs = [(sym, bar) for bar in ("5m", "15m") for sym in universe]
+    hits = []
+    with ThreadPoolExecutor(6) as ex:
+        for symbol, bar, klines, lines, evs in ex.map(work, jobs):
+            if isinstance(evs, str):
+                sig_log(f"跳过 {disp(symbol)} {bar}: {evs}"); continue
+            if evs:
+                hits.append((symbol, bar, klines, lines, evs))
     passed, oi_cache, funding_cache = [], {}, {}
-    for bar in ("5m", "15m"):
-        for symbol in universe:            # 串行，不加并发
-            try:
-                klines = sig_call(sig_fetch_klines, symbol, bar,
-                                  SIG_CFG["limit"], warmup=200)
-            except Exception as e:
-                sig_log(f"跳过 {disp(symbol)} {bar}: {e}"); continue
-            if len(klines) < 260: continue
-            closes = [k["c"] for k in klines]
-            lines = sig_compute_lines(closes)
-            cutoff = klines[-1]["ts"] - hours*3600_000
-            for e in sig_detect(klines, bar):
-                if e["ts"] < cutoff: continue
-                funnel["events"] += 1
-                idx = e["idx"]
-                rv = sig_rvol_at(klines, idx)
-                if rv is None or rv < SIG_RVOL_MIN: continue
-                funnel["rvol"] += 1
-                # 一段形态候选：标准全过（粘合大实体破8线+RVOL+时效）即入列，
-                # 二段确认不过也推候选；确认过了只推确认（信息超集，不重复推）。
-                latest0 = len(klines) - 2
-                cl0 = sig_cluster(lines, latest0)
-                inval0 = None
-                if cl0:
-                    inval0 = cl0[0] if e["dir"] == "多" else cl0[1]
-                if symbol not in oi_cache:
-                    try: oi_cache[symbol] = sig_oi_follow(symbol, e["ts"])
-                    except Exception as ex:
-                        oi_cache[symbol] = (None, None)
-                        sig_log(f"OI失败 {disp(symbol)}: {ex}")
-                oi_since, oi_1h = oi_cache[symbol]
-                pct0 = SIG_FUNDING.get(symbol)
-                cand = {
-                    "stage": "candidate", "symbol": symbol, "bar": bar,
-                    "dir": e["dir"], "kind": e["kind"], "ts": e["ts"],
-                    "break_price": e["price"],
-                    "price": klines[latest0]["c"], "rvol": rv,
-                    "oi_since": oi_since, "oi_1h": oi_1h,
-                    "funding": pct0/100 if pct0 is not None else None,
-                    "inval": inval0 if inval0 is not None else e["price"],
-                    "trend": trend, "counter": False,
-                    "vol_surge": surge.get(symbol)}
-                ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
-                if not ok or not (e["confirmed"] or
-                        sig_diverged_now(lines, latest, e["dir"], bar)):
-                    funnel["candidate"] += 1; passed.append(cand); continue
-                funnel["standing"] += 1
-                if oi_since is None:
-                    funnel["candidate"] += 1; passed.append(cand); continue
-                counter = trend not in ("震荡", e["dir"])
-                oi_ok = True
-                if counter:
-                    if oi_since < SIG_OI_EXPLOSIVE: oi_ok = False
-                elif e["dir"] == "空" and trend == "空":
-                    if oi_since < SIG_OI_SHORT_DECLINE_MAX: oi_ok = False
-                elif oi_since < SIG_OI_FOLLOW_MIN: oi_ok = False
-                if not oi_ok:
-                    funnel["candidate"] += 1; passed.append(cand); continue
-                funnel["oi"] += 1
-                if symbol not in funding_cache:
-                    pct = SIG_FUNDING.get(symbol)   # 复用 build 本轮费率(%)
-                    if pct is not None:
-                        funding_cache[symbol] = pct/100
-                    else:
-                        try:
-                            d = sig_call(bn_get, "/fapi/v1/premiumIndex",
-                                         {"symbol": symbol})
-                            funding_cache[symbol] = float(d["lastFundingRate"])
-                        except Exception:
-                            funding_cache[symbol] = None
-                rate = funding_cache[symbol]
-                if rate is None or sig_funding_crowded(symbol, e["dir"], rate):
-                    cand["funding"] = rate
-                    funnel["candidate"] += 1; passed.append(cand); continue
-                funnel["passed"] += 1
-                passed.append({
-                    "stage": "confirm", "symbol": symbol, "bar": bar,
-                    "dir": e["dir"],
-                    "kind": e["kind"], "ts": e["ts"],
-                    "break_price": e["price"], "price": klines[latest]["c"],
-                    "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
-                    "funding": rate, "inval": inval, "trend": trend,
-                    "counter": counter, "vol_surge": surge.get(symbol)})
+    def push_cand(cand, klines):
+        if klines[-1]["ts"] - cand["ts"] <= SIG_CAND_FRESH_MIN*60_000:
+            funnel["candidate"] += 1; passed.append(cand)
+    for symbol, bar, klines, lines, evs in hits:
+        for e, rv in evs:
+            funnel["events"] += 1
+            if rv is None or rv < SIG_RVOL_MIN: continue
+            funnel["rvol"] += 1
+            idx = e["idx"]
+            latest0 = len(klines) - 2
+            cl0 = sig_cluster(lines, latest0)
+            inval0 = None
+            if cl0:
+                inval0 = cl0[0] if e["dir"] == "多" else cl0[1]
+            if symbol not in oi_cache:
+                try: oi_cache[symbol] = sig_oi_follow(symbol, e["ts"])
+                except Exception as ex:
+                    oi_cache[symbol] = (None, None)
+                    sig_log(f"OI失败 {disp(symbol)}: {ex}")
+            oi_since, oi_1h = oi_cache[symbol]
+            pct0 = SIG_FUNDING.get(symbol)
+            cand = {
+                "stage": "candidate", "symbol": symbol, "bar": bar,
+                "dir": e["dir"], "kind": e["kind"], "ts": e["ts"],
+                "break_price": e["price"],
+                "price": klines[latest0]["c"], "rvol": rv,
+                "oi_since": oi_since, "oi_1h": oi_1h,
+                "funding": pct0/100 if pct0 is not None else None,
+                "inval": inval0 if inval0 is not None else e["price"],
+                "trend": trend, "counter": False,
+                "vol_surge": surge.get(symbol),
+                "vol24": vol24.get(symbol, 0),
+                "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL}
+            ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
+            if not ok or not (e["confirmed"] or
+                    sig_diverged_now(lines, latest, e["dir"], bar)):
+                push_cand(cand, klines); continue
+            funnel["standing"] += 1
+            if oi_since is None:
+                push_cand(cand, klines); continue
+            counter = trend not in ("震荡", e["dir"])
+            oi_ok = True
+            if counter:
+                if oi_since < SIG_OI_EXPLOSIVE: oi_ok = False
+            elif e["dir"] == "空" and trend == "空":
+                if oi_since < SIG_OI_SHORT_DECLINE_MAX: oi_ok = False
+            elif oi_since < SIG_OI_FOLLOW_MIN: oi_ok = False
+            if not oi_ok:
+                push_cand(cand, klines); continue
+            funnel["oi"] += 1
+            if symbol not in funding_cache:
+                pct = SIG_FUNDING.get(symbol)
+                if pct is not None:
+                    funding_cache[symbol] = pct/100
+                else:
+                    try:
+                        d = sig_call(bn_get, "/fapi/v1/premiumIndex",
+                                     {"symbol": symbol})
+                        funding_cache[symbol] = float(d["lastFundingRate"])
+                    except Exception:
+                        funding_cache[symbol] = None
+            rate = funding_cache[symbol]
+            if rate is None or sig_funding_crowded(symbol, e["dir"], rate):
+                cand["funding"] = rate
+                push_cand(cand, klines); continue
+            funnel["passed"] += 1
+            passed.append({
+                "stage": "confirm", "symbol": symbol, "bar": bar,
+                "dir": e["dir"],
+                "kind": e["kind"], "ts": e["ts"],
+                "break_price": e["price"], "price": klines[latest]["c"],
+                "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
+                "funding": rate, "inval": inval, "trend": trend,
+                "counter": counter, "vol_surge": surge.get(symbol),
+                "vol24": vol24.get(symbol, 0),
+                "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL})
     sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
             f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
-            f"确认{funnel['passed']} | 形态候选{funnel['candidate']}")
+            f"确认{funnel['passed']} | 形态候选{funnel['candidate']} "
+            f"| 母集{len(universe)} 耗时{time.time()-t_start:.0f}s")
     passed.sort(key=lambda x: x["ts"], reverse=True)
     return passed
 
