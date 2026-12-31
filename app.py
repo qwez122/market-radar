@@ -245,12 +245,12 @@ SIG_SQUEEZE_PRESELECT = 15
 SIG_SQUEEZE_NEG_FUNDING_MAX = -0.10  # 负费率镜像（RED -1.57%）：空头付费逼空
 SIG_LOW_VOL = 2_000_000              # 形态候选低量标注线（24h成交额$）
 SIG_CAND_FRESH_MIN = 30              # 候选只推30min内新形态（2026-12-31收紧，防爆炸式推送；确认仍6h）
-SIG_CAND_MAX_PER_ROUND = 3           # 每轮候选最多3条（按量比排序），确认/逼空/上币不限
+SIG_CAND_MAX_PER_ROUND = 3           # 每轮候选最多3条（按综合分排序，量比只作门槛），确认/逼空/上币不限
 # ---- 2026-12-31 学习总结六改进（用户批准一起改）----
-# 2) 粘合观察：15m八线粘合先报观察（按粘合时长排序），站上八线+量比>=1.2推候选
+# 2) 粘合观察：15m八线粘合先报观察（按紧度/量比/成交额质量排序，时长不优先），站上八线+量比>=1.2推候选
 #    （MYX式安静站上：实体小量小，现大实体标准会晚报至第二段）
 SIG_WATCH_SPREAD = 0.010             # 粘合极差上限（15m，线簇宽/价）
-SIG_WATCH_MIN_BARS = 24              # 粘合时长下限根数（15m=6h，粘合越久质量越高）
+SIG_WATCH_MIN_BARS = 24              # 粘合时长下限根数（15m=6h；训练：>8h不再加分，长粘合胜率更低）
 SIG_WATCH_VOL_MIN = 2_000_000        # 观察名单24h成交额下限$（防低量刷屏）
 SIG_WATCH_MAX = 3                    # 每轮观察最多3条
 SIG_STAND_RVOL_MIN = 1.2             # 站上八线候选量比下限
@@ -264,6 +264,8 @@ SIG_DIV_MAX = 3                      # 每轮背离最多3条
 SIG_FIB_MAX = 2
 # MA200穿越看量（SAFE/MET：反复试探量小，再次穿越量显著放大=真站稳）
 SIG_MA200_MAX = 2
+SIG_MA200_RECROSS_MAX = 2            # 15m MA200再穿越每轮最多2条（训练Top档最强）
+SIG_MA200_RECROSS_VOL_MIN = 2_000_000  # 再穿越24h成交额下限$（防低量刷屏）
 # 3) 上币公告：Upbit/Bithumb/Binance公开接口，命中已有永续推【上币催化】
 SIG_LISTING_MAX_AGE_H = 24      # 只推24h内公告（有时间的源）
 SIG_TICKS = []        # build() 写入全市场 ticks [{raw,vol,chg,price}] 按量降序
@@ -295,6 +297,12 @@ SIG_GOLD_LOW = 3426.0
 SIG_GOLD_DEDUPE_H = 6
 SIG_STATE_LOCK = threading.RLock()  # SIG_SENT/状态落盘跨线程（主扫描+公告线程）互斥
 GOLD_LAST = [None]                 # 上次金价（穿越判定，重启后首检已越线推一次）
+# ---- 2027-01-01 训练结论落推送（722粘合突破/863 MA200再穿越，58天）----
+# 费率分位<=10%最好(25.8%)；粘合2-4h最好、>8h明显变差；量比单独高不分层；
+# BTC前24h跌>2%后突破更值钱；MA200再穿越洗久+量缩+放量再穿最强；
+# 爆量4h收盘中位-1.3%回落常态；到+5%后继续到+10%仅24.3%->分批移成本。
+SIG_BTC_CHG24 = [None]             # sig_btc_trend() 顺带写入 BTC 前24h涨跌%
+SIG_FUNDING_PCT_CACHE = {}         # {symbol:(ts,pct90)} 1h缓存，省请求
 
 def sig_log(*a):
     print(f"[signal {datetime.now(SIG_CST):%H:%M:%S}]", *a, flush=True)
@@ -336,6 +344,18 @@ def sig_oi_history(symbol, period="5m", limit=100):
            for r in rows]
     out.sort(key=lambda x: x["ts"])
     return out
+
+def sig_funding_pct90_cached(symbol):
+    """费率90天分位（1h缓存）。失败返回None，不编造。"""
+    hit = SIG_FUNDING_PCT_CACHE.get(symbol)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    try:
+        pct = sig_call(sig_funding_pct90, symbol)
+    except Exception:
+        pct = None
+    SIG_FUNDING_PCT_CACHE[symbol] = (time.time(), pct)
+    return pct
 
 def sig_funding_pct90(symbol):
     rows = bn_get("/fapi/v1/fundingRate", {"symbol": symbol, "limit": "270"})
@@ -576,6 +596,8 @@ def sig_btc_trend():
     closes = [k["c"] for k in ks]
     lines = sig_compute_lines(closes)
     i = len(ks) - 2
+    if i >= 96 and closes[i - 96]:
+        SIG_BTC_CHG24[0] = (closes[i] / closes[i - 96] - 1) * 100
     ma60, ma60_prev = lines["ma60"][i], lines["ma60"][i - 4]
     if ma60 is None or ma60_prev is None:
         return "震荡"
@@ -605,10 +627,7 @@ def sig_funding_crowded(symbol, direction, rate):
         return True
     if direction == "空" and rate <= -SIG_FUNDING_CROWD:
         return True
-    try:
-        pct = sig_call(sig_funding_pct90, symbol)
-    except Exception:
-        pct = None
+    pct = sig_funding_pct90_cached(symbol)
     if pct is None:
         return False
     if direction == "多" and pct >= 90 and rate > 0:
@@ -653,6 +672,63 @@ def _sig_push_log(key, msg, meta=None, dry_run=False):
     except Exception:
         pass
 
+def sig_conf_tier(score):
+    return "强" if score >= 4 else ("中" if score >= 2 else "弱")
+
+def sig_quality_score(p):
+    """综合分（训练结论）：费率分位/粘合时长档/BTC大势/OI跟进。
+    量比只作入选门槛、单独高不加分。返回 (score, tier, reasons)。
+    只排序过滤，不承诺涨幅（历史到+5%基线约两成）。"""
+    score, reasons = 0, []
+    direction = p.get("dir", "多")
+    pct = p.get("funding_pct90")
+    if pct is not None:
+        if direction == "多":
+            if pct <= 10: score += 2; reasons.append(f"费率分位{pct:.0f}%低位")
+            elif pct <= 30: score -= 1; reasons.append(f"费率分位{pct:.0f}%偏弱档")
+            elif pct >= 90: score -= 2; reasons.append(f"费率分位{pct:.0f}%拥挤")
+            elif pct >= 75: score -= 1; reasons.append(f"费率分位{pct:.0f}%偏高")
+        else:  # 空头镜像：费率分位高=多头付费拥挤，空头燃料
+            if pct >= 90: score += 2; reasons.append(f"费率分位{pct:.0f}%高位")
+            elif pct >= 70: score -= 1; reasons.append(f"费率分位{pct:.0f}%偏弱档")
+            elif pct <= 10: score -= 2; reasons.append(f"费率分位{pct:.0f}%空头拥挤")
+            elif pct <= 25: score -= 1; reasons.append(f"费率分位{pct:.0f}%偏低")
+    elif p.get("funding") is not None:
+        if direction == "多" and p["funding"] < 0:
+            score += 1; reasons.append("负费率上涨")
+        elif direction == "空" and p["funding"] > 0.0005:
+            score += 1; reasons.append("正费率拥挤")
+    hours = p.get("squeeze_hours")
+    if hours is not None:
+        if 2 <= hours <= 4: score += 2; reasons.append(f"粘合{hours:.0f}h黄金档")
+        elif 4 < hours <= 8: score += 1; reasons.append(f"粘合{hours:.0f}h")
+        elif hours > 8: reasons.append(f"粘合{hours:.0f}h长粘合不加分")
+    trend, btc24 = p.get("trend"), p.get("btc_chg24", SIG_BTC_CHG24[0])
+    if btc24 is not None:
+        if direction == "多" and btc24 < -2:
+            score += 2; reasons.append(f"BTC24h{btc24:+.1f}%大跌后反弹段")
+        elif direction == "空" and btc24 > 2:
+            score += 2; reasons.append(f"BTC24h{btc24:+.1f}%大涨后回落段")
+    if trend == direction:
+        score += 1; reasons.append("顺BTC大势")
+    elif trend not in (None, "震荡"):
+        score -= 1; reasons.append("逆BTC大势")
+    oi = p.get("oi_since")
+    if oi is not None:
+        if oi >= 8: score += 2; reasons.append(f"OI跟进{oi:+.1f}%")
+        elif oi >= 3: score += 1; reasons.append(f"OI跟进{oi:+.1f}%")
+        elif oi < 0: score -= 1; reasons.append(f"OI未跟{oi:+.1f}%")
+    if p.get("low_vol"):
+        score -= 1; reasons.append("低量")
+    return score, sig_conf_tier(score), reasons
+
+def sig_conf_line(p):
+    score, tier, reasons = sig_quality_score(p)
+    p["score"], p["tier"] = score, tier
+    return (f"置信 {tier}档（综合分{score}"
+            + (f"：{'、'.join(reasons)}" if reasons else "：无加分项")
+            + "；量比只作门槛不加分）")
+
 def sig_format_candidate(p):
     oi = "n/a" if p.get("oi_since") is None else f"{p['oi_since']:+.2f}%"
     fund = "n/a" if p.get("funding") is None else f"{p['funding']:+.3%}"
@@ -664,7 +740,10 @@ def sig_format_candidate(p):
         f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {oi}（待跟进，确认需站稳发散+OI>=3%）"
-        f" | 费率 {fund}\n"
+        f" | 费率 {fund}"
+        + (f"（90天分位{p['funding_pct90']:.0f}%）"
+           if p.get("funding_pct90") is not None else "") + "\n"
+        + sig_conf_line(p) + "\n"
         f"BTC大势 {p['trend']}"
         + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
         + (f" | {' '.join(p['tags'])}" if p.get("tags") else "")
@@ -681,12 +760,16 @@ def sig_format_signal(p):
         f"信号 {sig_fmt_ts(p['ts'])} 突破价 {p['break_price']:.6g} "
         f"现价 {p['price']:.6g}\n"
         f"量比 {p['rvol']:.2f}x | OI突破以来 {p['oi_since']:+.2f}% "
-        f"(1h {oi_1h}) | 费率 {p['funding']:+.3%}\n"
+        f"(1h {oi_1h}) | 费率 {p['funding']:+.3%}"
+        + (f"（90天分位{p['funding_pct90']:.0f}%）"
+           if p.get("funding_pct90") is not None else "") + "\n"
+        + sig_conf_line(p) + "\n"
         f"BTC大势 {p['trend']}{'（逆势，OI爆发级）' if p['counter'] else ''}"
         + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
         + (f" | {' '.join(p['tags'])}" if p.get("tags") else "")
         + "\n"
-        f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
+        f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）\n"
+        f"分批提示：到+5%先出一半、余仓移成本（历史到5%后继续到10%仅约24%）"
     )
 
 def sig_universe(topn):
@@ -968,7 +1051,7 @@ def sig_all_ticks():
     return out
 
 def sig_squeeze_duration(lines, closes, idx, spread_max):
-    """idx往前连续粘合根数（线簇极差<spread_max）。粘合时长=质量权重。"""
+    """idx往前连续粘合根数（线簇极差<spread_max）。训练：2-4h最好，>8h不加分。"""
     dur = 0
     for j in range(idx, max(199, idx - 200), -1):
         sp = sig_spread_at(lines, j, closes[j])
@@ -1040,15 +1123,94 @@ def sig_ma200_vol_tag(klines, lines, idx, direction):
         return "【MA200放量站稳】"
     return None
 
+def sig_watch_score(p):
+    """粘合观察质量分：紧度/量比/成交额优先，时长>8h不加分（训练结论）。"""
+    score = 0
+    if p.get("spread") is not None:
+        if p["spread"] <= 0.5: score += 2
+        elif p["spread"] <= 0.8: score += 1
+    if (p.get("rvol") or 0) >= SIG_STAND_RVOL_MIN: score += 1
+    if (p.get("vol24") or 0) >= 10_000_000: score += 1
+    hours = p["dur"] * 15 / 60
+    if hours <= 8: score += 1          # 6-8h档；>8h长粘合取消时长加分
+    return score
+
 def sig_format_watch(p):
     lo, hi = p["cluster"]
+    score = sig_watch_score(p); p["score"] = score
     return (f"【粘合观察】{disp(p['symbol'])} 15m 八线粘合{p['dur']}根"
-            f"（约{p['dur']*15/60:.0f}h，极差{p['spread']:.2f}%）\n"
+            f"（约{p['dur']*15/60:.0f}h，极差{p['spread']:.2f}%）"
+            f" 置信 {sig_conf_tier(score)}档（质量分{score}）\n"
             f"现价 {p['price']:.6g} 线簇 {lo:.6g}~{hi:.6g} | "
-            f"24h量${p['vol24']/1e6:.1f}M\n"
-            f"粘合越久爆发越大；站上八线+量比>={SIG_STAND_RVOL_MIN}再推候选，"
-            f"方向未定不预判")
+            f"24h量${p['vol24']/1e6:.1f}M | 量比{p.get('rvol') or 0:.2f}x\n"
+            f"历史粘合2-8h档较好、>8h长粘合胜率更低不加分；"
+            f"站上八线+量比>={SIG_STAND_RVOL_MIN}再推候选，方向未定不预判")
 
+
+def sig_ma200_recross_judge(klines, lines):
+    """MA200试探->震荡->再穿越（纯函数，15m，训练863事件口径）：
+    收盘上穿MA200(试探)，16根内跌回下方，96根内首次再上穿；
+    再穿越根须在最近2根已收盘内（推送时效）。返回 dict 或 None。
+    强档：震荡>=12h 且 再穿越量>=试探量2倍。"""
+    closes = [k["c"] for k in klines]
+    ma = lines["ma200"]
+    latest = len(klines) - 2
+    for j in (latest, latest - 1):
+        if j < 210 or ma[j] is None or ma[j - 1] is None:
+            continue
+        if not (closes[j - 1] <= ma[j - 1] and closes[j] > ma[j]):
+            continue
+        # 往前找最近一次试探：上穿后16根内跌回，且其后到j未再站上
+        for i in range(j - 2, max(200, j - 96) - 1, -1):
+            if ma[i] is None or ma[i - 1] is None:
+                continue
+            if not (closes[i - 1] <= ma[i - 1] and closes[i] > ma[i]):
+                continue
+            fall = next((k for k in range(i + 1, min(j, i + 17))
+                         if ma[k] is not None and closes[k] <= ma[k]), None)
+            if fall is None:
+                continue
+            if any(ma[k] is not None and closes[k] > ma[k]
+                   for k in range(fall + 1, j)):
+                continue                # 中间已再站上，本次不是首次再穿越
+            probe_vol = klines[i]["volq"] or 0
+            shake = klines[fall:j]
+            shake_avg = (sum(k["volq"] for k in shake) / len(shake)
+                         if shake else 0)
+            cross_vol = klines[j]["volq"] or 0
+            shake_h = (j - i) * 15 / 60
+            vol_mult = cross_vol / probe_vol if probe_vol else None
+            shrink = shake_avg / probe_vol if probe_vol else None
+            strong = shake_h >= 12 and (vol_mult or 0) >= 2
+            score = (2 if shake_h >= 12 else 1 if shake_h >= 6 else 0) \
+                + (2 if (shrink is not None and shrink <= 0.2)
+                   else 1 if (shrink is not None and shrink < 0.4) else 0) \
+                + (2 if (vol_mult or 0) >= 2 else 1 if (vol_mult or 0) >= 1 else 0)
+            return {"dir": "多", "idx": j, "ts": klines[j]["ts"],
+                    "price": closes[latest], "ma200": ma[j],
+                    "probe_ts": klines[i]["ts"], "shake_hours": shake_h,
+                    "shrink": shrink, "vol_mult": vol_mult,
+                    "strong": strong, "score": score,
+                    "tier": "强" if strong else sig_conf_tier(score),
+                    "inval": ma[j]}
+    return None
+
+def sig_format_ma200_recross(p):
+    shrink = "n/a" if p.get("shrink") is None else f"{p['shrink']:.2f}"
+    mult = "n/a" if p.get("vol_mult") is None else f"{p['vol_mult']:.1f}x"
+    pct = (f" | 费率90天分位{p['funding_pct90']:.0f}%"
+           if p.get("funding_pct90") is not None else "")
+    head = "【MA200再穿越·强档】" if p.get("strong") else "【MA200再穿越】"
+    return (f"{head}{disp(p['symbol'])} 15m 多头 置信 {p['tier']}档"
+            f"（综合分{p['score']}）\n"
+            f"试探 {sig_fmt_ts(p['probe_ts'])} 上穿MA200被打回，"
+            f"震荡{p['shake_hours']:.1f}h（量缩比{shrink}），"
+            f"{sig_fmt_ts(p['ts'])} 放量再穿越（穿越量{mult}试探量）\n"
+            f"现价 {p['price']:.6g} MA200 {p['ma200']:.6g} | "
+            f"24h量${p['vol24']/1e6:.1f}M{pct}\n"
+            f"历史该形态基线优于粘合突破，洗久+量缩+放量再穿为强档；"
+            f"到+5%先出一半移成本\n"
+            f"失效位 {p['inval']:.6g}（15m收盘跌回MA200下方）")
 
 def sig_burst_judge(klines):
     """爆量异动判定（纯函数）：最近SIG_BURST_LOOKBACK根已收盘5m中，
@@ -1128,29 +1290,43 @@ def sig_pin_judge(ks, tf):
                 "range_pct": rng / k["c"] * 100}
     return None
 
+def sig_burst_tier(p):
+    """爆量置信：该根涨幅<1%降级（训练5条仅1条跟随），OI跟随加分。"""
+    score = 0
+    if p.get("candle_chg", 0) >= 6: score += 2
+    elif p.get("candle_chg", 0) >= 1: score += 1
+    if (p.get("oi1h") or 0) >= 3: score += 1
+    elif p.get("oi1h") is not None and p["oi1h"] < 0: score -= 1
+    p["score"] = score
+    return sig_conf_tier(score + 1)     # 爆量基线跟随率较高，整体上移一档计
+
 def sig_format_burst(p):
     oi = "n/a" if p.get("oi1h") is None else f"{p['oi1h']:+.1f}%"
     oi24 = "n/a" if p.get("oi24h") is None else f"{p['oi24h']:+.1f}%"
     fund = "n/a" if p.get("funding") is None else f"{p['funding']:+.3%}"
     return (f"【爆量异动】{disp(p['symbol'])} 5m单根量${p['volq']/1e4:.0f}万 "
-            f"量比{p['rvol']:.0f}x\n"
+            f"量比{p['rvol']:.0f}x 置信 {sig_burst_tier(p)}档\n"
             f"爆量根 {sig_fmt_ts(p['ts'])} 收 {p['candle_close']:.6g}"
             f"（{p['candle_chg']:+.1f}%）现价 {p['price']:.6g} "
             f"24h {p['chg24']:+.1f}%\n"
             f"OI 1h {oi} 24h {oi24} | 费率 {fund} | "
             f"24h成交额 ${p['vol24']/1e6:.1f}M\n"
-            f"消息型爆拉形态链抓不住，先看OI跟不跟：OI不涨=现货推易回落")
+            f"消息型爆拉形态链抓不住，先看OI跟不跟：OI不涨=现货推易回落\n"
+            f"回落提醒：历史爆量后4h收盘中位-1.3%，冲高回落是常态，"
+            f"追高快进快出、先分批落袋")
 
 def sig_format_squat(p):
     lo, hi = p["cluster"]
     if p["dir"] == "多":
-        return (f"【下蹲再穿确认】{disp(p['symbol'])} 15m 多头\n"
+        tier = "强" if p["rvol"] >= 3 else "中"
+        return (f"【下蹲再穿确认】{disp(p['symbol'])} 15m 多头 置信 {tier}档\n"
                 f"{sig_fmt_ts(p['ts'])} 下蹲探 {p['squat_low']:.6g}"
                 f"（破线簇下沿{lo:.6g}）又收回站上全部八线"
                 f"（簇上沿{hi:.6g}）现价 {p['price']:.6g}\n"
                 f"量比 {p['rvol']:.2f}x | 洗盘下蹲+穿越站稳=二次确认\n"
                 f"失效位 {p['inval']:.6g}（15m收盘跌破下蹲低点）")
-    return (f"【上冲再穿确认】{disp(p['symbol'])} 15m 空头\n"
+    tier = "强" if p["rvol"] >= 3 else "中"
+    return (f"【上冲再穿确认】{disp(p['symbol'])} 15m 空头 置信 {tier}档\n"
             f"{sig_fmt_ts(p['ts'])} 上冲 {p['squat_high']:.6g}"
             f"（破线簇上沿{hi:.6g}）又收回跌破全部八线"
             f"（簇下沿{lo:.6g}）现价 {p['price']:.6g}\n"
@@ -1159,7 +1335,9 @@ def sig_format_squat(p):
 
 def sig_format_pin(p):
     kind = "长下影探底" if p["dir"] == "多" else "长上影见顶"
-    return (f"【长影线反转】{disp(p['symbol'])} {p['tf']} {kind}（{p['dir']}头）\n"
+    tier = "强" if p["shadow_mult"] >= 4 else "中"
+    return (f"【长影线反转】{disp(p['symbol'])} {p['tf']} {kind}（{p['dir']}头）"
+            f" 置信 {tier}档\n"
             f"{sig_fmt_ts(p['ts'])} 影线端 {p['extreme']:.6g} 收 {p['price']:.6g} "
             f"影线{p['shadow_mult']:.1f}倍实体 全幅{p['range_pct']:.2f}%\n"
             f"阶段{'低' if p['dir'] == '多' else '高'}点附近长影=反转证据，"
@@ -1190,9 +1368,9 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             klines = sig_call(sig_fetch_klines, symbol, bar,
                               SIG_CFG["limit"], warmup=200)
         except Exception as e:
-            return (symbol, bar, None, None, str(e), None, None)
+            return (symbol, bar, None, None, str(e), None, None, None)
         if len(klines) < 260:
-            return (symbol, bar, None, None, None, None, None)
+            return (symbol, bar, None, None, None, None, None, None)
         cutoff = klines[-1]["ts"] - hours*3600_000
         evs = []
         for e in sig_detect(klines, bar):
@@ -1200,23 +1378,25 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             rv = sig_rvol_at(klines, e["idx"])
             evs.append((e, rv))
         lines = sig_compute_lines([k["c"] for k in klines])
-        ws = burst = squat = None
+        ws = burst = squat = recross = None
         if bar == "15m":
             try: ws = sig_watch_stand(klines, lines)
             except Exception: ws = None
             try: squat = sig_squat_judge(klines, lines)
             except Exception: squat = None
+            try: recross = sig_ma200_recross_judge(klines, lines)
+            except Exception: recross = None
         if bar == "5m":                 # 爆量异动复用已拉5m，零新增请求
             try: burst = sig_burst_judge(klines)
             except Exception: burst = None
         if not evs and not ws:
-            return (symbol, bar, None, None, None, burst, squat)
-        return (symbol, bar, klines, lines, (evs, ws), burst, squat)
+            return (symbol, bar, None, None, None, burst, squat, recross)
+        return (symbol, bar, klines, lines, (evs, ws), burst, squat, recross)
     jobs = [(sym, bar) for bar in ("5m", "15m") for sym in universe]
-    hits, bursts, squats = [], [], []
+    hits, bursts, squats, recrosses = [], [], [], []
     chg24 = {t["raw"]: t["chg"] for t in ticks}
     with ThreadPoolExecutor(6) as ex:
-        for symbol, bar, klines, lines, evs, burst, squat in ex.map(work, jobs):
+        for symbol, bar, klines, lines, evs, burst, squat, recross in ex.map(work, jobs):
             if isinstance(evs, str):
                 sig_log(f"跳过 {disp(symbol)} {bar}: {evs}"); continue
             if burst:
@@ -1224,11 +1404,16 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                                "vol24": vol24.get(symbol, 0), **burst})
             if squat:
                 squats.append({"symbol": symbol, **squat})
+            if recross and vol24.get(symbol, 0) >= SIG_MA200_RECROSS_VOL_MIN:
+                recrosses.append({"symbol": symbol,
+                                  "vol24": vol24.get(symbol, 0), **recross})
             if evs:
                 hits.append((symbol, bar, klines, lines, evs))
     passed, oi_cache, funding_cache = [], {}, {}
     def push_cand(cand, klines):
         if klines[-1]["ts"] - cand["ts"] <= SIG_CAND_FRESH_MIN*60_000:
+            if cand.get("funding_pct90") is None:
+                cand["funding_pct90"] = sig_funding_pct90_cached(cand["symbol"])
             funnel["candidate"] += 1; passed.append(cand)
     watch_list, stand_list = [], []
     for symbol, bar, klines, lines, (evs, ws) in hits:
@@ -1261,6 +1446,9 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 "funding": pct0/100 if pct0 is not None else None,
                 "inval": ws["inval"], "trend": trend, "counter": False,
                 "vol_surge": surge.get(symbol), "tags": tags,
+                "dur_bars": ws["dur"], "squeeze_hours": ws["dur"] * 15 / 60,
+                "btc_chg24": SIG_BTC_CHG24[0],
+                "funding_pct90": sig_funding_pct90_cached(symbol),
                 "vol24": vol24.get(symbol, 0),
                 "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL})
         for e, rv in evs:
@@ -1289,13 +1477,16 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 "funding": pct0/100 if pct0 is not None else None,
                 "inval": inval0 if inval0 is not None else e["price"],
                 "trend": trend, "counter": False,
-                "vol_surge": surge.get(symbol),
+                "vol_surge": surge.get(symbol), "btc_chg24": SIG_BTC_CHG24[0],
+                "funding_pct90": None,
                 "vol24": vol24.get(symbol, 0),
                 "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL}
             _tags = []
             _dur = sig_squeeze_duration(
                 lines, [k["c"] for k in klines], idx - 1,
                 SIG_CFG["squeeze_spread"] * sig_tf_factor(bar))
+            cand["dur_bars"] = _dur
+            cand["squeeze_hours"] = _dur * SIG_BAR_MIN[bar] / 60
             if _dur >= 8: _tags.append(f"粘合{_dur}根")
             _mt = sig_ma200_vol_tag(klines, lines, idx, e["dir"])
             if _mt: _tags.append(_mt)
@@ -1342,15 +1533,21 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 "funding": rate, "inval": inval, "trend": trend,
                 "counter": counter, "vol_surge": surge.get(symbol),
                 "tags": cand.get("tags"),
+                "dur_bars": cand.get("dur_bars"),
+                "squeeze_hours": cand.get("squeeze_hours"),
+                "btc_chg24": SIG_BTC_CHG24[0],
+                "funding_pct90": sig_funding_pct90_cached(symbol),
                 "vol24": vol24.get(symbol, 0),
                 "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL})
     for c in stand_list:                # 站上候选同样受30min时效约束
         funnel["candidate"] += 1; passed.append(c)
-    watch_list.sort(key=lambda x: -x["dur"])
+    watch_list.sort(key=lambda x: (-sig_watch_score(x), x["spread"],
+                                   -x["vol24"]))
     sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
             f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
             f"确认{funnel['passed']} | 形态候选{funnel['candidate']}"
             f"（含站上{len(stand_list)}）| 粘合观察{len(watch_list)}"
+            f" | MA200再穿越{len(recrosses)}"
             f" | 母集{len(universe)} 耗时{time.time()-t_start:.0f}s")
     passed.sort(key=lambda x: x["ts"], reverse=True)
     bursts.sort(key=lambda x: -x["rvol"])
@@ -1375,6 +1572,22 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             except Exception:
                 pass
     squats.sort(key=lambda x: -x["rvol"])
+    bursts[:SIG_BURST_MAX + 3] = sorted(
+        bursts[:SIG_BURST_MAX + 3],
+        key=lambda x: (-(sig_burst_tier(x) == "强"), -x.get("score", 0),
+                       -x.get("candle_chg", 0)))
+    recrosses.sort(key=lambda x: (-x["score"], -x["shake_hours"]))
+    for p in recrosses[:6]:             # 只给靠前几个补费率分位（缓存）
+        p["funding_pct90"] = sig_funding_pct90_cached(p["symbol"])
+        pct = p["funding_pct90"]
+        if pct is not None:
+            if pct <= 10: p["score"] += 2
+            elif pct >= 90: p["score"] -= 2
+            elif pct >= 75: p["score"] -= 1
+        if not p["strong"]:
+            p["tier"] = sig_conf_tier(p["score"])
+    recrosses.sort(key=lambda x: (-x["strong"], -x["score"],
+                                  -x["shake_hours"]))
     if bursts or squats:
         sig_log(f"爆量异动{len(bursts)}个"
                 + (": " + ", ".join(f"{disp(b['symbol'])} {b['rvol']:.0f}x"
@@ -1382,7 +1595,7 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 + f" | 下蹲再穿{len(squats)}个"
                 + (": " + ", ".join(disp(s["symbol"]) for s in squats[:5])
                    if squats else ""))
-    return passed + watch_list[:SIG_WATCH_MAX], bursts, squats
+    return passed + watch_list[:SIG_WATCH_MAX], bursts, squats, recrosses
 
 def sig_format_oi_start(p):
     return (
@@ -1887,13 +2100,14 @@ def signal_scan_and_push(topn=None, dry_run=False):
               and now-v >= (30*86400 if k.startswith("listing")
                             else 36*3600 if k.startswith("pin|")
                             else 12*3600 if k.split("|")[0] in
-                            ("div", "watch", "fib", "ma200", "squat")
+                            ("div", "watch", "fib", "ma200", "squat",
+                             "ma200recross")
                             else SIG_DEDUPE_HOURS*3600)]:
         del SIG_SENT[k]
     for k in [k for k in SIG_SENT if k.startswith("divinv|")
               and f"div|{k.split('|',1)[1]}" not in SIG_SENT]:
         del SIG_SENT[k]                 # 背离去重过期后失效位一并清
-    passed, bursts, squats = sig_scan(topn=topn)
+    passed, bursts, squats, recrosses = sig_scan(topn=topn)
     oi_passed = sig_oi_start_scan(topn=topn)
     try:
         squeeze = sig_squeeze_scan()    # 逼空单独标记，失败不影响其余
@@ -1915,16 +2129,22 @@ def signal_scan_and_push(topn=None, dry_run=False):
         divs, fibs, ma200s, div_notices, pins = [], [], [], [], []
         sig_log(f"背离扫描失败（跳过）: {e}")
     if not (passed or oi_passed or squeeze or listings or golds
-            or bursts or squats or pins
+            or bursts or squats or recrosses or pins
             or divs or fibs or ma200s or div_notices):
         sig_log("无合格信号，不推。")
         if not dry_run: _sig_save_state()   # 保存公告基线
         return 0
     queue = []
+    for p in passed:
+        if p.get("stage") in ("candidate", "confirm"):
+            p["score"], p["tier"], _ = sig_quality_score(p)
     cands = sorted([p for p in passed if p.get("stage") == "candidate"],
-                   key=lambda x: -(x.get("rvol") or 0))
+                   key=lambda x: (-x.get("score", 0),
+                                  -(x.get("oi_since")
+                                    if x.get("oi_since") is not None else -999),
+                                  -x["ts"]))
     kept, dropped = 0, 0
-    for p in cands:                     # 候选每轮最多3条按量比（收紧）
+    for p in cands:                     # 候选每轮最多3条按综合分（量比只作门槛）
         key = f"{p['symbol']}|{p['bar']}|{p['dir']}|candidate"
         if key in SIG_SENT: continue
         if kept >= SIG_CAND_MAX_PER_ROUND:
@@ -1934,7 +2154,7 @@ def signal_scan_and_push(topn=None, dry_run=False):
                       {"symbol": p["symbol"], "price": p["price"],
                        "kind": "形态候选"}))
     if dropped:
-        sig_log(f"候选收紧：本轮{len(cands)}条只推量比前{kept}，"
+        sig_log(f"候选收紧：本轮{len(cands)}条只推综合分前{kept}，"
                 f"压下{dropped}条（下轮仍新形态再议）")
     for p in passed:
         stage = p.get("stage", "confirm")
@@ -1958,10 +2178,22 @@ def signal_scan_and_push(topn=None, dry_run=False):
         queue.append((f"fib|{p['symbol']}", sig_format_fib(p),
                       {"symbol": p["symbol"], "price": p["price"],
                        "kind": "61.8回踩确认"}))
+    recross_syms = {p["symbol"] for p in recrosses[:SIG_MA200_RECROSS_MAX]}
     for p in ma200s:
+        if p["symbol"] in recross_syms:
+            continue                    # 同币已有15m再穿越独立推送，不重复
         queue.append((f"ma200|{p['symbol']}", sig_format_ma200(p),
                       {"symbol": p["symbol"], "price": p["price"],
                        "kind": "MA200放量站稳"}))
+    kept = 0
+    for p in recrosses:                 # MA200再穿越每轮限量、去重不占名额
+        key = f"ma200recross|{p['symbol']}|{p['ts']}"
+        if key in SIG_SENT: continue
+        if kept >= SIG_MA200_RECROSS_MAX: break
+        kept += 1
+        queue.append((key, sig_format_ma200_recross(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "MA200再穿越"}))
     for p in div_notices:
         queue.append((f"divinval|{p['symbol']}|{p['dir']}|{int(now)}",
                       sig_format_div_inval(p),
