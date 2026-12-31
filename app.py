@@ -230,7 +230,7 @@ SIG_SENT = {}          # 去重状态 {key: ts}，另落盘 best-effort
 # ---- 2026-12-30 MAGMA复盘三改进（用户批准）----
 # 1) 量突变入池：成交额前50外，24h量>=自身前6日均值4倍的币额外入形态母集
 SIG_SURGE_VR_MIN = 4.0        # 量突变倍数下限（近24h/前6日均值）
-SIG_SURGE_VOL_MIN = 8_000_000 # 近24h成交额绝对下限$（防低量基数虚高）
+SIG_SURGE_VOL_MIN = 3_000_000 # 近24h成交额绝对下限$（2027-01-01由800万降至300万，STAR/TAKE式漏报）
 SIG_SURGE_BASE_MIN = 400_000  # 前6日均成交额下限$（基数太小不算突变）
 SIG_SURGE_PRESELECT = 40      # 前50外按成交额预选上限（控制请求量）
 SIG_SURGE_MAX = 20            # 额外入池上限
@@ -267,6 +267,34 @@ SIG_MA200_MAX = 2
 # 3) 上币公告：Upbit/Bithumb/Binance公开接口，命中已有永续推【上币催化】
 SIG_LISTING_MAX_AGE_H = 24      # 只推24h内公告（有时间的源）
 SIG_TICKS = []        # build() 写入全市场 ticks [{raw,vol,chg,price}] 按量降序
+# ---- 2027-01-01 改进（用户批准“改吧”）----
+# 爆量异动：5m单根量>=20万美元且量比(对前20根均量)>=50倍（TAKE/STAR式
+# 消息型一根拉穿，形态链抓不住；绝对量兜底防低量基数虚高）。
+# 复用 sig_scan 已拉的5m K线，零新增请求。6h去重，每轮最多3条。
+SIG_BURST_VOL_MIN = 200_000     # 5m单根成交额下限$
+SIG_BURST_RVOL_MIN = 50.0       # 量比下限（本根量/前20根均量，成交额口径）
+SIG_BURST_MAX = 3               # 每轮最多3条
+SIG_BURST_LOOKBACK = 3          # 查最近3根已收盘5m（主扫描15min一轮不漏根）
+# 上币公告高频轮询：独立轻量线程90秒一轮（POPCAT公告12:27推送12:59太晚）
+SIG_LISTING_POLL_SEC = 90
+# 长影线反转：4h/日线影线>=实体2倍且在近20根阶段高/低点附近
+# （黄金4h低3509收3570样本）。复用背离扫描前100币的4h/日线K线。
+SIG_PIN_SHADOW_MULT = 2.0       # 影线/实体下限
+SIG_PIN_MIN_RANGE_PCT = 0.3     # 全幅/价下限%（滤小波动噪音）
+SIG_PIN_NEAR_EXTREME = 0.01     # 距近20根极值1%内算阶段高/低点附近
+SIG_PIN_MAX = 3
+# 下蹲再穿确认：15m先探破线簇下方又收回站上全部八线+量比放大
+# （我踏马来了16:15样本：洗盘下蹲+穿越站稳=二次确认）。复用15m K线。
+SIG_SQUAT_RVOL_MIN = 1.2
+SIG_SQUAT_MAX = 3
+SIG_SQUAT_LOOKBACK = 4          # 查最近4根已收盘15m
+# 黄金日线背离盯盘（阈值常量，形态变了改这里）：站上EMA9/EMA20或跌破前低
+SIG_GOLD_EMA9 = 3594.0
+SIG_GOLD_EMA20 = 3639.0
+SIG_GOLD_LOW = 3426.0
+SIG_GOLD_DEDUPE_H = 6
+SIG_STATE_LOCK = threading.RLock()  # SIG_SENT/状态落盘跨线程（主扫描+公告线程）互斥
+GOLD_LAST = [None]                 # 上次金价（穿越判定，重启后首检已越线推一次）
 
 def sig_log(*a):
     print(f"[signal {datetime.now(SIG_CST):%H:%M:%S}]", *a, flush=True)
@@ -597,6 +625,33 @@ def sig_send_tg(token, chat_id, text):
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.load(r).get("ok", False)
 
+
+def _sig_push_log(key, msg, meta=None, dry_run=False):
+    """推送日志落盘 push_log.jsonl（币种/类型/时间/推送价），供复盘拉升。
+    best-effort：写失败绝不影响推送。文件过大时只留最近500条。"""
+    try:
+        meta = meta or {}
+        kind = meta.get("kind")
+        if not kind:
+            m = msg.split("】", 1)[0] if "】" in msg else ""
+            kind = m.lstrip("【") or key.split("|")[0]
+        rec = {"ts": int(time.time()),
+               "time": datetime.now(SIG_CST).strftime("%Y-%m-%d %H:%M:%S"),
+               "key": key, "kind": kind,
+               "symbol": meta.get("symbol"),
+               "price": meta.get("price"),
+               "dry_run": bool(dry_run), "msg": msg}
+        path = os.environ.get("PUSH_LOG_FILE", "push_log.jsonl")
+        with SIG_STATE_LOCK:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if os.path.getsize(path) > 512_000:
+                with open(path, encoding="utf-8") as f:
+                    lines = f.readlines()[-500:]
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+    except Exception:
+        pass
 
 def sig_format_candidate(p):
     oi = "n/a" if p.get("oi_since") is None else f"{p['oi_since']:+.2f}%"
@@ -995,6 +1050,122 @@ def sig_format_watch(p):
             f"方向未定不预判")
 
 
+def sig_burst_judge(klines):
+    """爆量异动判定（纯函数）：最近SIG_BURST_LOOKBACK根已收盘5m中，
+    单根成交额>=20万美元且量比(对前20根均量)>=50倍，取量比最大一根。
+    返回 dict 或 None。TAKE 23:15单根23.2万/此前每根1-3千即此类。"""
+    latest = len(klines) - 2            # 最近已收盘
+    best = None
+    for j in range(max(20, latest - SIG_BURST_LOOKBACK + 1), latest + 1):
+        volq = klines[j].get("volq") or 0
+        if volq < SIG_BURST_VOL_MIN:
+            continue
+        avg = sum(k.get("volq") or 0 for k in klines[j - 20:j]) / 20
+        if not avg:
+            continue
+        rv = volq / avg
+        if rv < SIG_BURST_RVOL_MIN:
+            continue
+        if best is None or rv > best["rvol"]:
+            prev_c = klines[j - 1]["c"]
+            best = {"idx": j, "ts": klines[j]["ts"], "volq": volq,
+                    "rvol": rv, "price": klines[latest]["c"],
+                    "candle_close": klines[j]["c"],
+                    "candle_chg": (klines[j]["c"] / prev_c - 1) * 100
+                    if prev_c else 0}
+    return best
+
+def sig_squat_judge(klines, lines):
+    """下蹲再穿判定（纯函数，15m）：最近几根已收盘中有一根先探破
+    八线簇下方（low<簇下沿）又收回站上全部八线（close>簇上沿），
+    此前一根收盘不在线簇下方（是回踩洗盘不是破位），量比>=1.2。
+    空头镜像：先冲破簇上沿又收回跌破全部八线。返回 dict 或 None。"""
+    latest = len(klines) - 2
+    closes = [k["c"] for k in klines]
+    for j in range(latest, max(210, latest - SIG_SQUAT_LOOKBACK), -1):
+        cl, pcl = sig_cluster(lines, j), sig_cluster(lines, j - 1)
+        if not cl or not pcl:
+            continue
+        lo, hi = cl
+        rv = sig_rvol_at(klines, j)
+        if rv is None or rv < SIG_SQUAT_RVOL_MIN:
+            continue
+        if klines[j]["l"] < lo and closes[j] > hi and closes[j - 1] >= pcl[0]:
+            return {"dir": "多", "idx": j, "ts": klines[j]["ts"],
+                    "price": closes[latest], "squat_low": klines[j]["l"],
+                    "cluster": cl, "rvol": rv, "inval": klines[j]["l"]}
+        if klines[j]["h"] > hi and closes[j] < lo and closes[j - 1] <= pcl[1]:
+            return {"dir": "空", "idx": j, "ts": klines[j]["ts"],
+                    "price": closes[latest], "squat_high": klines[j]["h"],
+                    "cluster": cl, "rvol": rv, "inval": klines[j]["h"]}
+    return None
+
+def sig_pin_judge(ks, tf):
+    """长影线反转判定（纯函数，ks为已收盘序列）：最后一根影线>=实体2倍、
+    全幅>=0.3%、收盘在反向半区、影线端在近20根阶段极值1%附近。
+    下影=探底反转（多），上影=见顶（空）。返回 dict 或 None。"""
+    if len(ks) < 25:
+        return None
+    k = ks[-1]
+    body = abs(k["c"] - k["o"])
+    rng = k["h"] - k["l"]
+    if rng <= 0 or not k["c"] or rng / k["c"] * 100 < SIG_PIN_MIN_RANGE_PCT:
+        return None
+    lower = min(k["o"], k["c"]) - k["l"]
+    upper = k["h"] - max(k["o"], k["c"])
+    seg = ks[-20:]
+    if lower >= SIG_PIN_SHADOW_MULT * max(body, rng * 0.05) \
+            and lower >= 0.5 * rng and k["c"] >= k["l"] + 0.6 * rng \
+            and k["l"] <= min(x["l"] for x in seg) * (1 + SIG_PIN_NEAR_EXTREME):
+        return {"dir": "多", "tf": tf, "ts": k["ts"], "price": k["c"],
+                "extreme": k["l"], "shadow_mult": lower / max(body, 1e-12),
+                "range_pct": rng / k["c"] * 100}
+    if upper >= SIG_PIN_SHADOW_MULT * max(body, rng * 0.05) \
+            and upper >= 0.5 * rng and k["c"] <= k["h"] - 0.6 * rng \
+            and k["h"] >= max(x["h"] for x in seg) * (1 - SIG_PIN_NEAR_EXTREME):
+        return {"dir": "空", "tf": tf, "ts": k["ts"], "price": k["c"],
+                "extreme": k["h"], "shadow_mult": upper / max(body, 1e-12),
+                "range_pct": rng / k["c"] * 100}
+    return None
+
+def sig_format_burst(p):
+    oi = "n/a" if p.get("oi1h") is None else f"{p['oi1h']:+.1f}%"
+    oi24 = "n/a" if p.get("oi24h") is None else f"{p['oi24h']:+.1f}%"
+    fund = "n/a" if p.get("funding") is None else f"{p['funding']:+.3%}"
+    return (f"【爆量异动】{disp(p['symbol'])} 5m单根量${p['volq']/1e4:.0f}万 "
+            f"量比{p['rvol']:.0f}x\n"
+            f"爆量根 {sig_fmt_ts(p['ts'])} 收 {p['candle_close']:.6g}"
+            f"（{p['candle_chg']:+.1f}%）现价 {p['price']:.6g} "
+            f"24h {p['chg24']:+.1f}%\n"
+            f"OI 1h {oi} 24h {oi24} | 费率 {fund} | "
+            f"24h成交额 ${p['vol24']/1e6:.1f}M\n"
+            f"消息型爆拉形态链抓不住，先看OI跟不跟：OI不涨=现货推易回落")
+
+def sig_format_squat(p):
+    lo, hi = p["cluster"]
+    if p["dir"] == "多":
+        return (f"【下蹲再穿确认】{disp(p['symbol'])} 15m 多头\n"
+                f"{sig_fmt_ts(p['ts'])} 下蹲探 {p['squat_low']:.6g}"
+                f"（破线簇下沿{lo:.6g}）又收回站上全部八线"
+                f"（簇上沿{hi:.6g}）现价 {p['price']:.6g}\n"
+                f"量比 {p['rvol']:.2f}x | 洗盘下蹲+穿越站稳=二次确认\n"
+                f"失效位 {p['inval']:.6g}（15m收盘跌破下蹲低点）")
+    return (f"【上冲再穿确认】{disp(p['symbol'])} 15m 空头\n"
+            f"{sig_fmt_ts(p['ts'])} 上冲 {p['squat_high']:.6g}"
+            f"（破线簇上沿{hi:.6g}）又收回跌破全部八线"
+            f"（簇下沿{lo:.6g}）现价 {p['price']:.6g}\n"
+            f"量比 {p['rvol']:.2f}x | 诱多上冲+跌回站稳=二次确认\n"
+            f"失效位 {p['inval']:.6g}（15m收盘站上上冲高点）")
+
+def sig_format_pin(p):
+    kind = "长下影探底" if p["dir"] == "多" else "长上影见顶"
+    return (f"【长影线反转】{disp(p['symbol'])} {p['tf']} {kind}（{p['dir']}头）\n"
+            f"{sig_fmt_ts(p['ts'])} 影线端 {p['extreme']:.6g} 收 {p['price']:.6g} "
+            f"影线{p['shadow_mult']:.1f}倍实体 全幅{p['range_pct']:.2f}%\n"
+            f"阶段{'低' if p['dir'] == '多' else '高'}点附近长影=反转证据，"
+            f"等下一根确认方向\n"
+            f"失效位 {p['extreme']:.6g}（{p['tf']}收盘越过影线端作废）")
+
 def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     """全市场形态扫描（2026-12-30扩：低量币突破不再漏）。
     母集=全部USDT永续（排除稳定/黄金），无量门槛；量突变标注保留。
@@ -1019,9 +1190,9 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             klines = sig_call(sig_fetch_klines, symbol, bar,
                               SIG_CFG["limit"], warmup=200)
         except Exception as e:
-            return (symbol, bar, None, None, str(e))
+            return (symbol, bar, None, None, str(e), None, None)
         if len(klines) < 260:
-            return (symbol, bar, None, None, None)
+            return (symbol, bar, None, None, None, None, None)
         cutoff = klines[-1]["ts"] - hours*3600_000
         evs = []
         for e in sig_detect(klines, bar):
@@ -1029,19 +1200,30 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             rv = sig_rvol_at(klines, e["idx"])
             evs.append((e, rv))
         lines = sig_compute_lines([k["c"] for k in klines])
-        ws = None
+        ws = burst = squat = None
         if bar == "15m":
             try: ws = sig_watch_stand(klines, lines)
             except Exception: ws = None
+            try: squat = sig_squat_judge(klines, lines)
+            except Exception: squat = None
+        if bar == "5m":                 # 爆量异动复用已拉5m，零新增请求
+            try: burst = sig_burst_judge(klines)
+            except Exception: burst = None
         if not evs and not ws:
-            return (symbol, bar, None, None, None)
-        return (symbol, bar, klines, lines, (evs, ws))
+            return (symbol, bar, None, None, None, burst, squat)
+        return (symbol, bar, klines, lines, (evs, ws), burst, squat)
     jobs = [(sym, bar) for bar in ("5m", "15m") for sym in universe]
-    hits = []
+    hits, bursts, squats = [], [], []
+    chg24 = {t["raw"]: t["chg"] for t in ticks}
     with ThreadPoolExecutor(6) as ex:
-        for symbol, bar, klines, lines, evs in ex.map(work, jobs):
+        for symbol, bar, klines, lines, evs, burst, squat in ex.map(work, jobs):
             if isinstance(evs, str):
                 sig_log(f"跳过 {disp(symbol)} {bar}: {evs}"); continue
+            if burst:
+                bursts.append({"symbol": symbol, "chg24": chg24.get(symbol, 0),
+                               "vol24": vol24.get(symbol, 0), **burst})
+            if squat:
+                squats.append({"symbol": symbol, **squat})
             if evs:
                 hits.append((symbol, bar, klines, lines, evs))
     passed, oi_cache, funding_cache = [], {}, {}
@@ -1059,7 +1241,8 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                                "cluster": ws["cluster"],
                                "vol24": vol24.get(symbol, 0),
                                "rvol": ws["rvol"]})
-        elif ws and ws["kind"] == "stand" and not evs:
+        elif ws and ws["kind"] == "stand" and not evs \
+                and symbol not in {s["symbol"] for s in squats}:
             # 安静站上（无大实体起爆事件时才补推，避免与候选重复）
             if symbol not in oi_cache:
                 try: oi_cache[symbol] = sig_oi_follow(symbol, ws["ts"])
@@ -1170,7 +1353,36 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             f"（含站上{len(stand_list)}）| 粘合观察{len(watch_list)}"
             f" | 母集{len(universe)} 耗时{time.time()-t_start:.0f}s")
     passed.sort(key=lambda x: x["ts"], reverse=True)
-    return passed + watch_list[:SIG_WATCH_MAX]
+    bursts.sort(key=lambda x: -x["rvol"])
+    for p in bursts[:SIG_BURST_MAX + 3]:   # 只给靠前几个补OI/费率，串行
+        p["oi1h"] = p["oi24h"] = p["funding"] = None
+        try:
+            hist = sig_call(sig_oi_history, p["symbol"], "1h", 25)
+            if len(hist) >= 2 and hist[-2]["oi"]:
+                p["oi1h"] = (hist[-1]["oi"] / hist[-2]["oi"] - 1) * 100
+            if len(hist) >= 25 and hist[0]["oi"]:
+                p["oi24h"] = (hist[-1]["oi"] / hist[0]["oi"] - 1) * 100
+        except Exception:
+            pass
+        pct = SIG_FUNDING.get(p["symbol"])
+        if pct is not None:
+            p["funding"] = pct / 100
+        else:
+            try:
+                d = sig_call(bn_get, "/fapi/v1/premiumIndex",
+                             {"symbol": p["symbol"]})
+                p["funding"] = float(d["lastFundingRate"])
+            except Exception:
+                pass
+    squats.sort(key=lambda x: -x["rvol"])
+    if bursts or squats:
+        sig_log(f"爆量异动{len(bursts)}个"
+                + (": " + ", ".join(f"{disp(b['symbol'])} {b['rvol']:.0f}x"
+                                    for b in bursts[:5]) if bursts else "")
+                + f" | 下蹲再穿{len(squats)}个"
+                + (": " + ", ".join(disp(s["symbol"]) for s in squats[:5])
+                   if squats else ""))
+    return passed + watch_list[:SIG_WATCH_MAX], bursts, squats
 
 def sig_format_oi_start(p):
     return (
@@ -1337,7 +1549,9 @@ def sig_find_divergence(ks, direction):
                             ("OBV", obv_div)) if v]
     if not kinds: return None
     return {"kinds": kinds, "rsi_now": rsi[ri], "rsi_prev": rsi[pi],
-            "extreme": ks[ri][key], "bars_ago": n - 1 - ri}
+            "extreme": ks[ri][key], "prev_extreme": ks[pi][key],
+            "extreme_ts": ks[ri]["ts"], "prev_ts": ks[pi]["ts"],
+            "bars_ago": n - 1 - ri}
 
 def sig_morph_4h(ks4):
     closes = [k["c"] for k in ks4]
@@ -1407,8 +1621,8 @@ def sig_divergence_scan():
             ks4 = sig_call(sig_fetch_klines, sym, "4h", 300, warmup=200)[:-1]
             ks1d = sig_call(sig_fetch_klines, sym, "1d", 160, warmup=60)[:-1]
         except Exception:
-            return sym, [], None, None, None
-        if len(ks4) < 250: return sym, [], None, None, None
+            return sym, [], None, None, None, []
+        if len(ks4) < 250: return sym, [], None, None, None, []
         morph = sig_morph_4h(ks4)
         rv = sig_rvol_at(ks4, len(ks4) - 1)
         divs = []
@@ -1424,11 +1638,20 @@ def sig_divergence_scan():
         if fib: fib.update({"symbol": sym, "vol": t["vol"]})
         ma = sig_ma200_stand_check(ks4, morph["lines"])
         if ma: ma.update({"symbol": sym, "vol": t["vol"]})
-        return sym, divs, fib, ma, ks4[-1]["c"]
-    all_divs, fibs, mas, close4h = [], [], [], {}
+        pins = []                       # 长影线复用已拉4h/日线，零新增请求
+        for tf, ks in (("4h", ks4), ("日线", ks1d)):
+            try:
+                pin = sig_pin_judge(ks, tf)
+            except Exception:
+                pin = None
+            if pin:
+                pins.append({"symbol": sym, "vol": t["vol"], **pin})
+        return sym, divs, fib, ma, ks4[-1]["c"], pins
+    all_divs, fibs, mas, close4h, all_pins = [], [], [], {}, []
     with ThreadPoolExecutor(6) as ex:
-        for sym, divs, fib, ma, c4 in ex.map(scan_one, ticks):
+        for sym, divs, fib, ma, c4, pins in ex.map(scan_one, ticks):
             all_divs += divs
+            all_pins += pins
             if fib: fibs.append(fib)
             if ma: mas.append(ma)
             if c4: close4h[sym] = c4
@@ -1439,7 +1662,10 @@ def sig_divergence_scan():
         if k in merged:
             merged[k]["tfs"].append(d["tf"])
             merged[k]["kinds"] = sorted(set(merged[k]["kinds"] + d["kinds"]))
-            if d["tf"] == "4h": merged[k]["extreme"] = d["extreme"]
+            if d["tf"] == "4h":
+                for f in ("extreme", "prev_extreme", "rsi_now", "rsi_prev",
+                          "extreme_ts", "prev_ts"):
+                    if f in d: merged[k][f] = d[f]
         else:
             d["tfs"] = [d["tf"]]; merged[k] = d
     # 数据层只查合并后候选（OI背离/费率）
@@ -1494,10 +1720,12 @@ def sig_divergence_scan():
             notices.append({"symbol": sym, "dir": direction,
                             "inval": inval, "price": c4})
             del SIG_SENT[key]
+    all_pins.sort(key=lambda x: -x["shadow_mult"])
     sig_log(f"背离母集{len(ticks)} 原始{len(all_divs)} 合并{len(cands)} "
             f"合格{len(passed)} | 61.8回踩{len(fibs)} MA200真站稳{len(mas)} "
-            f"失效通知{len(notices)}")
-    return passed[:SIG_DIV_MAX], fibs[:SIG_FIB_MAX], mas[:SIG_MA200_MAX], notices
+            f"长影线{len(all_pins)} 失效通知{len(notices)}")
+    return (passed[:SIG_DIV_MAX], fibs[:SIG_FIB_MAX], mas[:SIG_MA200_MAX],
+            notices, all_pins)
 
 def sig_format_divergence(p):
     bottom = p["dir"] == "bottom"
@@ -1507,10 +1735,17 @@ def sig_format_divergence(p):
     oi = "n/a" if p["oi24"] is None else f"{p['oi24']:+.1f}%"
     fund = "n/a" if p["funding"] is None else f"{p['funding']:+.3%}"
     rv = "n/a" if p["rvol"] is None else f"{p['rvol']:.2f}x"
+    ext_name = "背离低点" if bottom else "背离高点"
+    prev_name = "前低" if bottom else "前高"
     return (f"{head}{disp(p['symbol'])} {'+'.join(p['tfs'])} "
             f"{'/'.join(p['kinds'])}背离 {p['score']}分\n"
-            f"现价 {p['price']:.6g} 24h {p['chg']:+.1f}% | RSI "
-            f"{p['rsi_prev']:.0f}->{p['rsi_now']:.0f} | 形态4h {state}\n"
+            f"现价 {p['price']:.6g} 24h {p['chg']:+.1f}% | 形态4h {state}\n"
+            f"{ext_name} {p['extreme']:.6g}（{sig_fmt_ts(p['extreme_ts'])}，"
+            f"RSI {p['rsi_now']:.1f}）vs {prev_name} "
+            f"{p.get('prev_extreme', p['extreme']):.6g}"
+            f"（{sig_fmt_ts(p.get('prev_ts', p['extreme_ts']))}，"
+            f"RSI {p['rsi_prev']:.1f}）：价{'再探低' if bottom else '再冲高'}"
+            f"RSI{'抬高' if bottom else '降低'}\n"
             f"OI24h {oi}{'（OI背离）' if p.get('oi_div') else ''} | "
             f"量比4h {rv} | 费率 {fund}\n"
             f"失效位 {p['extreme']:.6g}（4h收盘越过背离极值作废，会推失效通知）"
@@ -1556,6 +1791,85 @@ def _sig_save_state():
     except Exception:
         pass
 
+def sig_gold_watch(dry_run=False):
+    """黄金日线背离盯盘：金价穿越3594(EMA9)/3639(EMA20)上方或跌破
+    3426前低推提醒，6h去重。数据源 gold()（api.gold-api.com），
+    失败返回[]不编造。返回 [(key,msg,meta)]，发送方负责推送/落盘。"""
+    g = gold()
+    price = (g or {}).get("price")
+    if not price:
+        sig_log("黄金价拉取失败（跳过盯盘）")
+        return []
+    prev, GOLD_LAST[0] = GOLD_LAST[0], price
+    now = time.time(); out = []
+    checks = [(f"gold|above{SIG_GOLD_EMA9:.0f}", SIG_GOLD_EMA9, "above",
+               f"站上日线EMA9 {SIG_GOLD_EMA9:.0f}，底背离第一确认"),
+              (f"gold|above{SIG_GOLD_EMA20:.0f}", SIG_GOLD_EMA20, "above",
+               f"站上日线EMA20 {SIG_GOLD_EMA20:.0f}，底背离第二确认"),
+              (f"gold|below{SIG_GOLD_LOW:.0f}", SIG_GOLD_LOW, "below",
+               f"跌破前低 {SIG_GOLD_LOW:.0f}，日线底背离失效")]
+    for key, thr, side, desc in checks:
+        crossed = (price >= thr and (prev is None or prev < thr)) \
+            if side == "above" else \
+            (price <= thr and (prev is None or prev > thr))
+        if not crossed:
+            continue
+        if now - SIG_SENT.get(key, 0) < SIG_GOLD_DEDUPE_H * 3600:
+            continue
+        if not dry_run:
+            SIG_SENT[key] = now
+        out.append((key,
+                    f"【黄金盯盘】伦敦金 XAU {price:.2f} {desc}\n"
+                    f"日线RSI底背离背景（双底{SIG_GOLD_LOW:.0f}/3509），"
+                    f"阈值常量SIG_GOLD_*可改",
+                    {"symbol": "XAU", "price": price, "kind": "黄金盯盘"}))
+    return out
+
+def listing_poller():
+    """上币公告高频轮询线程：90秒一轮，与15分钟主扫描分离
+    （POPCAT公告12:27推送12:59太晚）。首轮建基线不推旧公告，
+    单源429/失败在 sig_listing_scan 内跳过不崩。黄金盯盘骑同一线程。"""
+    while True:
+        try:
+            token = os.environ.get("TG_TOKEN", "")
+            chat_id = os.environ.get("TG_CHAT_ID", "")
+            dry_run = os.environ.get("TG_DRY_RUN") == "1"
+            if not dry_run and (not token or not chat_id):
+                time.sleep(300); continue
+            with SIG_STATE_LOCK:
+                _sig_load_state()
+                try:
+                    listings = sig_listing_scan()
+                except Exception as e:
+                    listings = []; sig_log(f"上币公告扫描失败（跳过）: {e}")
+                try:
+                    golds = sig_gold_watch(dry_run=dry_run)
+                except Exception as e:
+                    golds = []; sig_log(f"黄金盯盘失败（跳过）: {e}")
+                queue = [(f"listing-push|{p['exchange']}|{p['id']}|{p['symbol']}",
+                          sig_format_listing(p),
+                          {"symbol": p["symbol"], "price": None,
+                           "kind": "上币催化"}) for p in listings] + golds
+                for key, msg, meta in queue:
+                    if key in SIG_SENT and not key.startswith("gold|"):
+                        continue
+                    if dry_run:
+                        sig_log(f"[dry-run] 会推:\n{msg}")
+                        _sig_push_log(key, msg, meta, dry_run=True)
+                        continue
+                    try:
+                        if sig_send_tg(token, chat_id, msg):
+                            SIG_SENT[key] = time.time()
+                            _sig_push_log(key, msg, meta)
+                            sig_log(f"已推 {key}")
+                    except Exception as e:
+                        sig_log(f"TG 推送失败 {key}: {e}")
+                if not dry_run:
+                    _sig_save_state()   # 保存公告基线/去重
+        except Exception as e:
+            sig_log(f"公告轮询线程异常（继续）: {e}")
+        time.sleep(SIG_LISTING_POLL_SEC)
+
 def signal_scan_and_push(topn=None, dry_run=False):
     """雷达每轮刷新后顺带扫一次；没设 TG 环境变量直接跳过不报错。"""
     token = os.environ.get("TG_TOKEN", "")
@@ -1568,32 +1882,40 @@ def signal_scan_and_push(topn=None, dry_run=False):
         topn = int(os.environ.get("SIGNAL_TOP_N", "50"))
     _sig_load_state()                   # 公告基线/去重需先载入
     now = time.time()
-    for k in [k for k, v in SIG_SENT.items()
+    for k in [k for k, v in list(SIG_SENT.items())
               if not k.startswith("divinv|")
               and now-v >= (30*86400 if k.startswith("listing")
+                            else 36*3600 if k.startswith("pin|")
                             else 12*3600 if k.split("|")[0] in
-                            ("div", "watch", "fib", "ma200")
+                            ("div", "watch", "fib", "ma200", "squat")
                             else SIG_DEDUPE_HOURS*3600)]:
         del SIG_SENT[k]
     for k in [k for k in SIG_SENT if k.startswith("divinv|")
               and f"div|{k.split('|',1)[1]}" not in SIG_SENT]:
         del SIG_SENT[k]                 # 背离去重过期后失效位一并清
-    passed = sig_scan(topn=topn)
+    passed, bursts, squats = sig_scan(topn=topn)
     oi_passed = sig_oi_start_scan(topn=topn)
     try:
         squeeze = sig_squeeze_scan()    # 逼空单独标记，失败不影响其余
     except Exception as e:
         squeeze = []; sig_log(f"逼空扫描失败（跳过）: {e}")
+    listings, golds = [], []
+    if dry_run:                         # 真推走90秒公告线程，干跑验一次
+        try:
+            listings = sig_listing_scan()
+        except Exception as e:
+            sig_log(f"上币公告扫描失败（跳过）: {e}")
+        try:
+            golds = sig_gold_watch(dry_run=True)
+        except Exception as e:
+            sig_log(f"黄金盯盘失败（跳过）: {e}")
     try:
-        listings = sig_listing_scan()   # 上币公告，失败不影响其余
+        divs, fibs, ma200s, div_notices, pins = sig_divergence_scan()
     except Exception as e:
-        listings = []; sig_log(f"上币公告扫描失败（跳过）: {e}")
-    try:
-        divs, fibs, ma200s, div_notices = sig_divergence_scan()
-    except Exception as e:
-        divs, fibs, ma200s, div_notices = [], [], [], []
+        divs, fibs, ma200s, div_notices, pins = [], [], [], [], []
         sig_log(f"背离扫描失败（跳过）: {e}")
-    if not (passed or oi_passed or squeeze or listings
+    if not (passed or oi_passed or squeeze or listings or golds
+            or bursts or squats or pins
             or divs or fibs or ma200s or div_notices):
         sig_log("无合格信号，不推。")
         if not dry_run: _sig_save_state()   # 保存公告基线
@@ -1608,7 +1930,9 @@ def signal_scan_and_push(topn=None, dry_run=False):
         if kept >= SIG_CAND_MAX_PER_ROUND:
             dropped += 1; continue
         kept += 1
-        queue.append((key, sig_format_candidate(p)))
+        queue.append((key, sig_format_candidate(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "形态候选"}))
     if dropped:
         sig_log(f"候选收紧：本轮{len(cands)}条只推量比前{kept}，"
                 f"压下{dropped}条（下轮仍新形态再议）")
@@ -1616,26 +1940,61 @@ def signal_scan_and_push(topn=None, dry_run=False):
         stage = p.get("stage", "confirm")
         if stage == "candidate": continue
         if stage == "watch":
-            queue.append((f"watch|{p['symbol']}", sig_format_watch(p)))
+            queue.append((f"watch|{p['symbol']}", sig_format_watch(p),
+                          {"symbol": p["symbol"], "price": p["price"],
+                           "kind": "粘合观察"}))
         else:
             queue.append((f"{p['symbol']}|{p['bar']}|{p['dir']}|{stage}",
-                          sig_format_signal(p)))
+                          sig_format_signal(p),
+                          {"symbol": p["symbol"], "price": p["price"],
+                           "kind": "确认"}))
     for p in divs:
         queue.append((f"div|{p['symbol']}|{p['dir']}",
-                      sig_format_divergence(p), p))
+                      sig_format_divergence(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "背离共振", "dir": p["dir"],
+                       "extreme": p["extreme"]}))
     for p in fibs:
-        queue.append((f"fib|{p['symbol']}", sig_format_fib(p)))
+        queue.append((f"fib|{p['symbol']}", sig_format_fib(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "61.8回踩确认"}))
     for p in ma200s:
-        queue.append((f"ma200|{p['symbol']}", sig_format_ma200(p)))
+        queue.append((f"ma200|{p['symbol']}", sig_format_ma200(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "MA200放量站稳"}))
     for p in div_notices:
         queue.append((f"divinval|{p['symbol']}|{p['dir']}|{int(now)}",
-                      sig_format_div_inval(p)))
-    queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p))
+                      sig_format_div_inval(p),
+                      {"symbol": p["symbol"], "price": p["price"],
+                       "kind": "背离失效"}))
+    queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p),
+               {"symbol": p["symbol"], "price": p["price"], "kind": "OI启动"})
               for p in oi_passed]
-    queue += [(f"{p['symbol']}|逼空", sig_format_squeeze(p))
-              for p in squeeze]
+    queue += [(f"{p['symbol']}|逼空", sig_format_squeeze(p),
+               {"symbol": p["symbol"], "price": p["price"],
+                "kind": "逼空进行中"}) for p in squeeze]
     queue += [(f"listing-push|{p['exchange']}|{p['id']}|{p['symbol']}",
-               sig_format_listing(p)) for p in listings]
+               sig_format_listing(p),
+               {"symbol": p["symbol"], "price": None, "kind": "上币催化"})
+              for p in listings]
+    queue += golds                      # 仅干跑时有（真推走公告线程）
+    for items, cap, keyfn, fmt, kind in (
+            (bursts, SIG_BURST_MAX,
+             lambda p: f"burst|{p['symbol']}", sig_format_burst, "爆量异动"),
+            (squats, SIG_SQUAT_MAX,
+             lambda p: f"squat|{p['symbol']}|{p['dir']}|{p['ts']}",
+             sig_format_squat, "下蹲再穿确认"),
+            (pins, SIG_PIN_MAX,
+             lambda p: f"pin|{p['symbol']}|{p['tf']}|{p['dir']}|{p['ts']}",
+             sig_format_pin, "长影线反转")):
+        kept = 0                        # 每轮限量（去重的不占名额）
+        for p in items:
+            key = keyfn(p)
+            if key in SIG_SENT: continue
+            if kept >= cap: break
+            kept += 1
+            queue.append((key, fmt(p), {"symbol": p["symbol"],
+                                        "price": p["price"], "kind": kind}))
     sent = 0
     for item in queue:
         key, msg = item[0], item[1]
@@ -1645,11 +2004,13 @@ def signal_scan_and_push(topn=None, dry_run=False):
                                and legacy in SIG_SENT):
             sig_log(f"去重跳过 {key}"); continue
         if dry_run:
-            sig_log(f"[dry-run] 会推:\n{msg}"); continue
+            sig_log(f"[dry-run] 会推:\n{msg}")
+            _sig_push_log(key, msg, payload, dry_run=True); continue
         try:
             if sig_send_tg(token, chat_id, msg):
                 SIG_SENT[key] = now; sent += 1; sig_log(f"已推 {key}")
-                if payload is not None:  # 背离记失效位，越过推失效通知
+                _sig_push_log(key, msg, payload)
+                if payload and "extreme" in payload:  # 背离记失效位
                     SIG_SENT[f"divinv|{payload['symbol']}|"
                              f"{payload['dir']}"] = payload["extreme"]
             else:
@@ -2126,6 +2487,7 @@ if __name__ == "__main__":
         signal_scan_and_push(dry_run="--dry-run" in sys.argv)
         sys.exit(0)
     threading.Thread(target=refresher, daemon=True).start()
+    threading.Thread(target=listing_poller, daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     print(f"market-radar on :{port}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
