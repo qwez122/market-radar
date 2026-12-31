@@ -244,7 +244,26 @@ SIG_SQUEEZE_VOL_MIN = 5_000_000 # 24h成交额下限$
 SIG_SQUEEZE_PRESELECT = 15
 SIG_SQUEEZE_NEG_FUNDING_MAX = -0.10  # 负费率镜像（RED -1.57%）：空头付费逼空
 SIG_LOW_VOL = 2_000_000              # 形态候选低量标注线（24h成交额$）
-SIG_CAND_FRESH_MIN = 75              # 候选只推75min内新形态（防全市场6h积压刷屏；确认仍6h）
+SIG_CAND_FRESH_MIN = 30              # 候选只推30min内新形态（2026-12-31收紧，防爆炸式推送；确认仍6h）
+SIG_CAND_MAX_PER_ROUND = 3           # 每轮候选最多3条（按量比排序），确认/逼空/上币不限
+# ---- 2026-12-31 学习总结六改进（用户批准一起改）----
+# 2) 粘合观察：15m八线粘合先报观察（按粘合时长排序），站上八线+量比>=1.2推候选
+#    （MYX式安静站上：实体小量小，现大实体标准会晚报至第二段）
+SIG_WATCH_SPREAD = 0.010             # 粘合极差上限（15m，线簇宽/价）
+SIG_WATCH_MIN_BARS = 24              # 粘合时长下限根数（15m=6h，粘合越久质量越高）
+SIG_WATCH_VOL_MIN = 2_000_000        # 观察名单24h成交额下限$（防低量刷屏）
+SIG_WATCH_MAX = 3                    # 每轮观察最多3条
+SIG_STAND_RVOL_MIN = 1.2             # 站上八线候选量比下限
+SIG_STAND_MAX_DIST = 3.0             # 站上后距线簇上限%（拉远不追）
+# 3) 背离共振：RSI/MACD/OBV顶底背离(4h+日线)+八线形态+OI/量比/费率打分>=5+形态同向
+# 5) OBV背离+OI背离补进背离层；6) 多周期同向加分；顶背离只风险提示；失效推通知
+SIG_DIV_TOPN = 100                   # 背离母集：成交额前100
+SIG_DIV_SCORE_MIN = 5
+SIG_DIV_MAX = 3                      # 每轮背离最多3条
+# 4) 61.8%回踩确认（ZEC/AGT：深回踩守住61.8+站回八线=第二波）
+SIG_FIB_MAX = 2
+# MA200穿越看量（SAFE/MET：反复试探量小，再次穿越量显著放大=真站稳）
+SIG_MA200_MAX = 2
 # 3) 上币公告：Upbit/Bithumb/Binance公开接口，命中已有永续推【上币催化】
 SIG_LISTING_MAX_AGE_H = 24      # 只推24h内公告（有时间的源）
 SIG_TICKS = []        # build() 写入全市场 ticks [{raw,vol,chg,price}] 按量降序
@@ -593,6 +612,7 @@ def sig_format_candidate(p):
         f" | 费率 {fund}\n"
         f"BTC大势 {p['trend']}"
         + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
+        + (f" | {' '.join(p['tags'])}" if p.get("tags") else "")
         + f"\n失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
     )
 
@@ -609,6 +629,7 @@ def sig_format_signal(p):
         f"(1h {oi_1h}) | 费率 {p['funding']:+.3%}\n"
         f"BTC大势 {p['trend']}{'（逆势，OI爆发级）' if p['counter'] else ''}"
         + (f" | 量突变入池 {p['vol_surge']:.1f}x" if p.get("vol_surge") else "")
+        + (f" | {' '.join(p['tags'])}" if p.get("tags") else "")
         + "\n"
         f"失效位 {p['inval']:.6g}（{p['bar']}收盘越过失效）"
     )
@@ -891,6 +912,89 @@ def sig_all_ticks():
     out.sort(key=lambda x: x["vol"], reverse=True)
     return out
 
+def sig_squeeze_duration(lines, closes, idx, spread_max):
+    """idx往前连续粘合根数（线簇极差<spread_max）。粘合时长=质量权重。"""
+    dur = 0
+    for j in range(idx, max(199, idx - 200), -1):
+        sp = sig_spread_at(lines, j, closes[j])
+        if sp is None or sp >= spread_max:
+            break
+        dur += 1
+    return dur
+
+def sig_watch_stand(klines, lines):
+    """15m粘合观察+安静站上/跌破检测（MYX式）。返回 dict 或 None。
+    stand: 最近2根已收盘内收盘穿越全部八线、此前粘合>=8根、量比>=1.2；
+    watch: 当前仍粘合>=24根且价在线簇内。"""
+    closes = [k["c"] for k in klines]
+    latest = len(klines) - 2
+    if latest < 210:
+        return None
+    for j in (latest, latest - 1):
+        cl, pcl = sig_cluster(lines, j), sig_cluster(lines, j - 1)
+        if not cl or not pcl:
+            continue
+        lo, hi = cl
+        direction = None
+        if closes[j - 1] <= pcl[1] and closes[j] > hi:
+            direction, dist = "多", (closes[j] / hi - 1) * 100
+        elif closes[j - 1] >= pcl[0] and closes[j] < lo:
+            direction, dist = "空", (lo / closes[j] - 1) * 100
+        if not direction or dist > SIG_STAND_MAX_DIST:
+            continue
+        dur = sig_squeeze_duration(lines, closes, j - 1, SIG_CFG["squeeze_spread"])
+        rv = sig_rvol_at(klines, j)
+        if dur >= 8 and rv is not None and rv >= SIG_STAND_RVOL_MIN:
+            return {"kind": "stand", "dir": direction, "idx": j,
+                    "ts": klines[j]["ts"], "price": closes[j], "rvol": rv,
+                    "dur": dur, "inval": lo if direction == "多" else hi}
+    cl = sig_cluster(lines, latest)
+    if cl and cl[0] <= closes[latest] <= cl[1]:
+        dur = sig_squeeze_duration(lines, closes, latest, SIG_WATCH_SPREAD)
+        if dur >= SIG_WATCH_MIN_BARS:
+            sp = sig_spread_at(lines, latest, closes[latest])
+            return {"kind": "watch", "dir": "多", "idx": latest,
+                    "ts": klines[latest]["ts"], "price": closes[latest],
+                    "rvol": sig_rvol_at(klines, latest) or 0, "dur": dur,
+                    "spread": (sp or 0) * 100, "inval": cl[0],
+                    "cluster": cl}
+    return None
+
+def sig_ma200_vol_tag(klines, lines, idx, direction):
+    """MA200穿越看量：本次穿越量>=此前穿越均量3倍（或量比>=3）标真站稳。"""
+    ma = lines["ma200"]
+    closes = [k["c"] for k in klines]
+    if ma[idx] is None or ma[idx - 1] is None:
+        return None
+    crossed = (closes[idx - 1] <= ma[idx - 1] and closes[idx] > ma[idx]) \
+        if direction == "多" else \
+        (closes[idx - 1] >= ma[idx - 1] and closes[idx] < ma[idx])
+    if not crossed:
+        return None
+    prev_vols = []
+    for j in range(max(201, idx - 200), idx):
+        if ma[j] is None or ma[j - 1] is None:
+            continue
+        if (closes[j - 1] <= ma[j - 1]) != (closes[j] <= ma[j]):
+            prev_vols.append(klines[j]["volq"])
+    vol = klines[idx]["volq"]
+    if prev_vols and vol >= 2.5 * (sum(prev_vols) / len(prev_vols)):
+        return f"【MA200放量站稳·穿越量{vol/(sum(prev_vols)/len(prev_vols)):.1f}x前均】"
+    rv = sig_rvol_at(klines, idx)
+    if not prev_vols and rv is not None and rv >= 5:
+        return "【MA200放量站稳】"
+    return None
+
+def sig_format_watch(p):
+    lo, hi = p["cluster"]
+    return (f"【粘合观察】{disp(p['symbol'])} 15m 八线粘合{p['dur']}根"
+            f"（约{p['dur']*15/60:.0f}h，极差{p['spread']:.2f}%）\n"
+            f"现价 {p['price']:.6g} 线簇 {lo:.6g}~{hi:.6g} | "
+            f"24h量${p['vol24']/1e6:.1f}M\n"
+            f"粘合越久爆发越大；站上八线+量比>={SIG_STAND_RVOL_MIN}再推候选，"
+            f"方向未定不预判")
+
+
 def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     """全市场形态扫描（2026-12-30扩：低量币突破不再漏）。
     母集=全部USDT永续（排除稳定/黄金），无量门槛；量突变标注保留。
@@ -924,10 +1028,14 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
             if e["ts"] < cutoff: continue
             rv = sig_rvol_at(klines, e["idx"])
             evs.append((e, rv))
-        if not evs:
-            return (symbol, bar, None, None, None)
         lines = sig_compute_lines([k["c"] for k in klines])
-        return (symbol, bar, klines, lines, evs)
+        ws = None
+        if bar == "15m":
+            try: ws = sig_watch_stand(klines, lines)
+            except Exception: ws = None
+        if not evs and not ws:
+            return (symbol, bar, None, None, None)
+        return (symbol, bar, klines, lines, (evs, ws))
     jobs = [(sym, bar) for bar in ("5m", "15m") for sym in universe]
     hits = []
     with ThreadPoolExecutor(6) as ex:
@@ -940,7 +1048,38 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
     def push_cand(cand, klines):
         if klines[-1]["ts"] - cand["ts"] <= SIG_CAND_FRESH_MIN*60_000:
             funnel["candidate"] += 1; passed.append(cand)
-    for symbol, bar, klines, lines, evs in hits:
+    watch_list, stand_list = [], []
+    for symbol, bar, klines, lines, (evs, ws) in hits:
+        if ws and ws["kind"] == "watch" and \
+                vol24.get(symbol, 0) >= SIG_WATCH_VOL_MIN:
+            watch_list.append({"stage": "watch", "symbol": symbol,
+                               "bar": bar, "dir": "多", "ts": ws["ts"],
+                               "price": ws["price"], "dur": ws["dur"],
+                               "spread": ws["spread"],
+                               "cluster": ws["cluster"],
+                               "vol24": vol24.get(symbol, 0),
+                               "rvol": ws["rvol"]})
+        elif ws and ws["kind"] == "stand" and not evs:
+            # 安静站上（无大实体起爆事件时才补推，避免与候选重复）
+            if symbol not in oi_cache:
+                try: oi_cache[symbol] = sig_oi_follow(symbol, ws["ts"])
+                except Exception: oi_cache[symbol] = (None, None)
+            oi_since, oi_1h = oi_cache[symbol]
+            pct0 = SIG_FUNDING.get(symbol)
+            tags = [f"粘合{ws['dur']}根后站上"]
+            mt = sig_ma200_vol_tag(klines, lines, ws["idx"], ws["dir"])
+            if mt: tags.append(mt)
+            stand_list.append({
+                "stage": "candidate", "symbol": symbol, "bar": bar,
+                "dir": ws["dir"], "kind": "站上八线", "ts": ws["ts"],
+                "break_price": ws["price"],
+                "price": klines[len(klines)-2]["c"], "rvol": ws["rvol"],
+                "oi_since": oi_since, "oi_1h": oi_1h,
+                "funding": pct0/100 if pct0 is not None else None,
+                "inval": ws["inval"], "trend": trend, "counter": False,
+                "vol_surge": surge.get(symbol), "tags": tags,
+                "vol24": vol24.get(symbol, 0),
+                "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL})
         for e, rv in evs:
             funnel["events"] += 1
             if rv is None or rv < SIG_RVOL_MIN: continue
@@ -970,6 +1109,14 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 "vol_surge": surge.get(symbol),
                 "vol24": vol24.get(symbol, 0),
                 "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL}
+            _tags = []
+            _dur = sig_squeeze_duration(
+                lines, [k["c"] for k in klines], idx - 1,
+                SIG_CFG["squeeze_spread"] * sig_tf_factor(bar))
+            if _dur >= 8: _tags.append(f"粘合{_dur}根")
+            _mt = sig_ma200_vol_tag(klines, lines, idx, e["dir"])
+            if _mt: _tags.append(_mt)
+            cand["tags"] = _tags
             ok, latest, inval = sig_standing(klines, lines, idx, e["dir"])
             if not ok or not (e["confirmed"] or
                     sig_diverged_now(lines, latest, e["dir"], bar)):
@@ -1011,14 +1158,19 @@ def sig_scan(topn=50, hours=SIG_SIGNAL_HOURS):
                 "rvol": rv, "oi_since": oi_since, "oi_1h": oi_1h,
                 "funding": rate, "inval": inval, "trend": trend,
                 "counter": counter, "vol_surge": surge.get(symbol),
+                "tags": cand.get("tags"),
                 "vol24": vol24.get(symbol, 0),
                 "low_vol": vol24.get(symbol, 0) < SIG_LOW_VOL})
+    for c in stand_list:                # 站上候选同样受30min时效约束
+        funnel["candidate"] += 1; passed.append(c)
+    watch_list.sort(key=lambda x: -x["dur"])
     sig_log(f"漏斗 起爆{funnel['events']} -> 量比{funnel['rvol']} -> "
             f"站稳发散{funnel['standing']} -> OI跟进{funnel['oi']} -> "
-            f"确认{funnel['passed']} | 形态候选{funnel['candidate']} "
-            f"| 母集{len(universe)} 耗时{time.time()-t_start:.0f}s")
+            f"确认{funnel['passed']} | 形态候选{funnel['candidate']}"
+            f"（含站上{len(stand_list)}）| 粘合观察{len(watch_list)}"
+            f" | 母集{len(universe)} 耗时{time.time()-t_start:.0f}s")
     passed.sort(key=lambda x: x["ts"], reverse=True)
-    return passed
+    return passed + watch_list[:SIG_WATCH_MAX]
 
 def sig_format_oi_start(p):
     return (
@@ -1114,6 +1266,276 @@ def sig_oi_start_scan(topn=50):
     passed.sort(key=lambda x: x["oi_1h"], reverse=True)
     return passed
 
+# ---- 背离共振（2026-12-31 学习改进3/4/5/6 + MA200穿越看量）----
+def sig_rsi_series(closes, n=14):
+    out = [None] * len(closes)
+    if len(closes) <= n: return out
+    gains = losses = 0.0
+    for i in range(1, n + 1):
+        d = closes[i] - closes[i - 1]
+        gains += max(d, 0); losses += max(-d, 0)
+    gains /= n; losses /= n
+    out[n] = 100.0 if losses == 0 else 100 - 100 / (1 + gains / losses)
+    for i in range(n + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains = (gains * (n - 1) + max(d, 0)) / n
+        losses = (losses * (n - 1) + max(-d, 0)) / n
+        out[i] = 100.0 if losses == 0 else 100 - 100 / (1 + gains / losses)
+    return out
+
+def sig_macd_hist(closes):
+    e12, e26 = sig_ema(closes, 12), sig_ema(closes, 26)
+    dif = [None if a is None or b is None else a - b
+           for a, b in zip(e12, e26)]
+    valid = [(i, d) for i, d in enumerate(dif) if d is not None]
+    hist = [None] * len(closes)
+    if len(valid) < 9: return hist
+    dea = sig_ema([d for _, d in valid], 9)
+    for (i, d), dv in zip(valid, dea):
+        if dv is not None: hist[i] = 2 * (d - dv)
+    return hist
+
+def sig_obv_series(klines):
+    out, obv = [], 0.0
+    for i, k in enumerate(klines):
+        if i > 0:
+            if k["c"] > klines[i - 1]["c"]: obv += k["vol"]
+            elif k["c"] < klines[i - 1]["c"]: obv -= k["vol"]
+        out.append(obv)
+    return out
+
+def sig_find_divergence(ks, direction):
+    """RSI/MACD/OBV背离。最近极值10根内，前极值前5~60根，前极值RSI须极端区。"""
+    closes = [k["c"] for k in ks]
+    rsi, hist, obv = sig_rsi_series(closes), sig_macd_hist(closes), \
+        sig_obv_series(ks)
+    n = len(ks)
+    if n < 80: return None
+    key = "l" if direction == "bottom" else "h"
+    recent = list(range(n - 10, n))
+    ri = (min if direction == "bottom" else max)(recent, key=lambda i: ks[i][key])
+    lo, hi = max(0, ri - 60), ri - 5
+    if hi - lo < 5: return None
+    window = list(range(lo, hi + 1))
+    pi = (min if direction == "bottom" else max)(window, key=lambda i: ks[i][key])
+    if direction == "bottom":
+        if ks[ri][key] > ks[pi][key] * 1.02: return None
+    elif ks[ri][key] < ks[pi][key] * 0.98: return None
+    if None in (rsi[ri], rsi[pi], hist[ri], hist[pi]): return None
+    price = closes[-1]
+    if direction == "bottom":
+        if rsi[pi] > 40: return None
+        rsi_div = rsi[ri] - rsi[pi] >= 5
+        macd_div = hist[ri] - hist[pi] >= 0.001 * price
+        obv_div = ks[ri][key] <= ks[pi][key] and obv[ri] > obv[pi]
+    else:
+        if rsi[pi] < 60: return None
+        rsi_div = rsi[pi] - rsi[ri] >= 5
+        macd_div = hist[pi] - hist[ri] >= 0.001 * price
+        obv_div = ks[ri][key] >= ks[pi][key] and obv[ri] < obv[pi]
+    kinds = [k for k, v in (("RSI", rsi_div), ("MACD", macd_div),
+                            ("OBV", obv_div)) if v]
+    if not kinds: return None
+    return {"kinds": kinds, "rsi_now": rsi[ri], "rsi_prev": rsi[pi],
+            "extreme": ks[ri][key], "bars_ago": n - 1 - ri}
+
+def sig_morph_4h(ks4):
+    closes = [k["c"] for k in ks4]
+    lines = sig_compute_lines(closes)
+    i = len(ks4) - 1
+    vals = [lines[k][i] for k in SIG_ALL]
+    if any(v is None for v in vals):
+        return {"state": "n/a", "ignition": None, "lines": lines}
+    price = closes[i]
+    state = "八线上" if price > max(vals) else \
+        ("八线下" if price < min(vals) else "线内")
+    ignition = None
+    for j in range(max(1, i - 5), i + 1):
+        vj = [lines[k][j] for k in SIG_ALL]
+        vp = [lines[k][j - 1] for k in SIG_ALL]
+        if any(v is None for v in vj + vp): continue
+        k = ks4[j]; body = abs(k["c"] - k["o"]); rng = k["h"] - k["l"]
+        if not (rng > 0 and body / rng >= 0.55 and body / k["o"] >= 0.005):
+            continue
+        if k["c"] > max(vj) and ks4[j - 1]["c"] <= max(vp) and k["c"] > k["o"]:
+            ignition = "向上起爆"
+        elif k["c"] < min(vj) and ks4[j - 1]["c"] >= min(vp) and k["c"] < k["o"]:
+            ignition = "向下起爆"
+    return {"state": state, "ignition": ignition, "lines": lines}
+
+def sig_fib618_check(ks4, morph):
+    """61.8%回踩确认：近120根4h高->低深回踩守住61.8，现价站回八线。"""
+    if morph["state"] != "八线上" or len(ks4) < 130: return None
+    seg = ks4[-120:]
+    hi_i = max(range(len(seg)), key=lambda i: seg[i]["h"])
+    if hi_i >= len(seg) - 5: return None
+    swing_hi = seg[hi_i]["h"]
+    after = seg[hi_i:]
+    swing_lo = min(k["l"] for k in after)
+    # 起涨低点：高点前60根最低
+    pre = ks4[max(0, len(ks4) - 120 + hi_i - 60):len(ks4) - 120 + hi_i + 1]
+    if not pre: return None
+    base_lo = min(k["l"] for k in pre)
+    if swing_hi <= base_lo: return None
+    fib = swing_hi - 0.618 * (swing_hi - base_lo)
+    price = ks4[-1]["c"]
+    if swing_lo >= fib * 0.99 and swing_lo <= fib * 1.04 \
+            and price >= fib * 1.03:
+        return {"fib": fib, "swing_hi": swing_hi, "swing_lo": swing_lo,
+                "price": price}
+    return None
+
+def sig_ma200_stand_check(ks4, lines):
+    """4h MA200再次穿越量显著放大=真站稳（近6根内穿越）。"""
+    closes = [k["c"] for k in ks4]
+    ma = lines["ma200"]
+    for idx in range(len(ks4) - 1, max(201, len(ks4) - 7), -1):
+        tag = sig_ma200_vol_tag(ks4, lines, idx, "多")
+        if tag and closes[-1] > ma[-1]:
+            return {"tag": tag, "price": closes[-1], "ma200": ma[-1],
+                    "ts": ks4[idx]["ts"]}
+    return None
+
+def sig_divergence_scan():
+    """背离共振+61.8+MA200真站稳。母集成交额前100，4h+日线。
+    返回 (div_list, fib_list, ma200_list, inval_notices)。"""
+    ticks = sig_ticks()[:SIG_DIV_TOPN]
+    tick_map = {t["raw"]: t for t in ticks}
+    def scan_one(t):
+        sym = t["raw"]
+        try:
+            ks4 = sig_call(sig_fetch_klines, sym, "4h", 300, warmup=200)[:-1]
+            ks1d = sig_call(sig_fetch_klines, sym, "1d", 160, warmup=60)[:-1]
+        except Exception:
+            return sym, [], None, None, None
+        if len(ks4) < 250: return sym, [], None, None, None
+        morph = sig_morph_4h(ks4)
+        rv = sig_rvol_at(ks4, len(ks4) - 1)
+        divs = []
+        for tf, ks in (("4h", ks4), ("日线", ks1d)):
+            for direction in ("bottom", "top"):
+                d = sig_find_divergence(ks, direction)
+                if d:
+                    divs.append({"symbol": sym, "tf": tf, "dir": direction,
+                                 **d, "morph": morph, "rvol": rv,
+                                 "price": t["price"], "chg": t["chg"],
+                                 "vol": t["vol"]})
+        fib = sig_fib618_check(ks4, morph)
+        if fib: fib.update({"symbol": sym, "vol": t["vol"]})
+        ma = sig_ma200_stand_check(ks4, morph["lines"])
+        if ma: ma.update({"symbol": sym, "vol": t["vol"]})
+        return sym, divs, fib, ma, ks4[-1]["c"]
+    all_divs, fibs, mas, close4h = [], [], [], {}
+    with ThreadPoolExecutor(6) as ex:
+        for sym, divs, fib, ma, c4 in ex.map(scan_one, ticks):
+            all_divs += divs
+            if fib: fibs.append(fib)
+            if ma: mas.append(ma)
+            if c4: close4h[sym] = c4
+    # 多周期合并：同币同向4h+日线 -> 一条，+1分
+    merged = {}
+    for d in all_divs:
+        k = (d["symbol"], d["dir"])
+        if k in merged:
+            merged[k]["tfs"].append(d["tf"])
+            merged[k]["kinds"] = sorted(set(merged[k]["kinds"] + d["kinds"]))
+            if d["tf"] == "4h": merged[k]["extreme"] = d["extreme"]
+        else:
+            d["tfs"] = [d["tf"]]; merged[k] = d
+    # 数据层只查合并后候选（OI背离/费率）
+    cands = list(merged.values())
+    def data_layer(d):
+        sym = d["symbol"]; oi24 = None
+        try:
+            hist = sig_call(sig_oi_history, sym, "1h", 25)
+            if len(hist) >= 25 and hist[0]["oi"]:
+                oi24 = (hist[-1]["oi"] / hist[0]["oi"] - 1) * 100
+        except Exception: pass
+        pct = SIG_FUNDING.get(sym)
+        return oi24, (pct / 100 if pct is not None else None)
+    with ThreadPoolExecutor(6) as ex:
+        for d, (oi24, funding) in zip(cands, ex.map(data_layer, cands)):
+            d["oi24"], d["funding"] = oi24, funding
+    passed = []
+    for d in cands:
+        bottom = d["dir"] == "bottom"
+        s = min(len(d["kinds"]), 2)          # 双/三背离2分，单1分
+        if len(d["tfs"]) > 1: s += 1         # 多周期共振
+        m = d["morph"]
+        morph_ok = (m["ignition"] == "向上起爆" or m["state"] == "八线上") \
+            if bottom else \
+            (m["ignition"] == "向下起爆" or m["state"] == "八线下")
+        if morph_ok: s += 2
+        if d["oi24"] is not None:
+            if bottom and d["oi24"] >= 3: s += 1
+            elif not bottom and d["oi24"] <= -3: s += 1
+            elif bottom and d["oi24"] >= 0 and d["chg"] <= 0:
+                s += 1; d["oi_div"] = True   # 价弱OI不降=低位接货
+            elif not bottom and d["oi24"] <= 0 and d["chg"] >= 0:
+                s += 1; d["oi_div"] = True
+        if d["funding"] is not None:
+            if bottom and d["funding"] < 0 and d["chg"] > 0: s += 1
+            elif not bottom and d["funding"] > 0 and d["chg"] < 0: s += 1
+        if d["rvol"] is not None and d["rvol"] >= 1.5: s += 1
+        d["score"], d["morph_ok"] = s, morph_ok
+        if s >= SIG_DIV_SCORE_MIN and morph_ok:
+            passed.append(d)
+    passed.sort(key=lambda x: -x["score"])
+    # 背离失效通知：已推背离的极值被4h收盘实体越过
+    notices = []
+    for key in list(SIG_SENT):
+        if not key.startswith("divinv|"): continue
+        _, sym, direction = key.split("|", 2)
+        inval = SIG_SENT[key]
+        c4 = close4h.get(sym)
+        if c4 is None: continue
+        broken = c4 < inval if direction == "bottom" else c4 > inval
+        if broken:
+            notices.append({"symbol": sym, "dir": direction,
+                            "inval": inval, "price": c4})
+            del SIG_SENT[key]
+    sig_log(f"背离母集{len(ticks)} 原始{len(all_divs)} 合并{len(cands)} "
+            f"合格{len(passed)} | 61.8回踩{len(fibs)} MA200真站稳{len(mas)} "
+            f"失效通知{len(notices)}")
+    return passed[:SIG_DIV_MAX], fibs[:SIG_FIB_MAX], mas[:SIG_MA200_MAX], notices
+
+def sig_format_divergence(p):
+    bottom = p["dir"] == "bottom"
+    head = "【底背离共振】" if bottom else "【顶背离风险提示】"
+    m = p["morph"]
+    state = m["state"] + (f"·{m['ignition']}" if m["ignition"] else "")
+    oi = "n/a" if p["oi24"] is None else f"{p['oi24']:+.1f}%"
+    fund = "n/a" if p["funding"] is None else f"{p['funding']:+.3%}"
+    rv = "n/a" if p["rvol"] is None else f"{p['rvol']:.2f}x"
+    return (f"{head}{disp(p['symbol'])} {'+'.join(p['tfs'])} "
+            f"{'/'.join(p['kinds'])}背离 {p['score']}分\n"
+            f"现价 {p['price']:.6g} 24h {p['chg']:+.1f}% | RSI "
+            f"{p['rsi_prev']:.0f}->{p['rsi_now']:.0f} | 形态4h {state}\n"
+            f"OI24h {oi}{'（OI背离）' if p.get('oi_div') else ''} | "
+            f"量比4h {rv} | 费率 {fund}\n"
+            f"失效位 {p['extreme']:.6g}（4h收盘越过背离极值作废，会推失效通知）"
+            + ("" if bottom else "\n顶背离只作风险提示，不摸顶做空依据"))
+
+def sig_format_fib(p):
+    return (f"【61.8回踩确认】{disp(p['symbol'])} 4h 现价 {p['price']:.6g}\n"
+            f"前高 {p['swing_hi']:.6g} 回踩低 {p['swing_lo']:.6g} "
+            f"守住61.8%位 {p['fib']:.6g} 并站回八线，第二波结构\n"
+            f"失效位 {p['fib']:.6g}（4h收盘跌破61.8报废，AGT式）")
+
+def sig_format_ma200(p):
+    return (f"{p['tag']}{disp(p['symbol'])} 4h 现价 {p['price']:.6g}\n"
+            f"穿越 {sig_fmt_ts(p['ts'])} MA200 {p['ma200']:.6g}，"
+            f"此前试探量小、这次放量=真站稳（SAFE/MET规律）\n"
+            f"失效位 {p['ma200']:.6g}（4h收盘跌回MA200下方）")
+
+def sig_format_div_inval(p):
+    bottom = p["dir"] == "bottom"
+    return (f"【背离失效】{disp(p['symbol'])} "
+            f"{'底' if bottom else '顶'}背离作废\n"
+            f"4h收盘 {p['price']:.6g} 已越过背离极值 {p['inval']:.6g}，"
+            f"原背离判断取消")
+
+
 def _sig_state_path():
     return os.environ.get("SIGNAL_STATE_FILE", "signal_state.json")
 
@@ -1147,9 +1569,15 @@ def signal_scan_and_push(topn=None, dry_run=False):
     _sig_load_state()                   # 公告基线/去重需先载入
     now = time.time()
     for k in [k for k, v in SIG_SENT.items()
-              if now-v >= (30*86400 if k.startswith("listing")
-                           else SIG_DEDUPE_HOURS*3600)]:
+              if not k.startswith("divinv|")
+              and now-v >= (30*86400 if k.startswith("listing")
+                            else 12*3600 if k.split("|")[0] in
+                            ("div", "watch", "fib", "ma200")
+                            else SIG_DEDUPE_HOURS*3600)]:
         del SIG_SENT[k]
+    for k in [k for k in SIG_SENT if k.startswith("divinv|")
+              and f"div|{k.split('|',1)[1]}" not in SIG_SENT]:
+        del SIG_SENT[k]                 # 背离去重过期后失效位一并清
     passed = sig_scan(topn=topn)
     oi_passed = sig_oi_start_scan(topn=topn)
     try:
@@ -1160,17 +1588,48 @@ def signal_scan_and_push(topn=None, dry_run=False):
         listings = sig_listing_scan()   # 上币公告，失败不影响其余
     except Exception as e:
         listings = []; sig_log(f"上币公告扫描失败（跳过）: {e}")
-    if not passed and not oi_passed and not squeeze and not listings:
+    try:
+        divs, fibs, ma200s, div_notices = sig_divergence_scan()
+    except Exception as e:
+        divs, fibs, ma200s, div_notices = [], [], [], []
+        sig_log(f"背离扫描失败（跳过）: {e}")
+    if not (passed or oi_passed or squeeze or listings
+            or divs or fibs or ma200s or div_notices):
         sig_log("无合格信号，不推。")
         if not dry_run: _sig_save_state()   # 保存公告基线
         return 0
     queue = []
+    cands = sorted([p for p in passed if p.get("stage") == "candidate"],
+                   key=lambda x: -(x.get("rvol") or 0))
+    kept, dropped = 0, 0
+    for p in cands:                     # 候选每轮最多3条按量比（收紧）
+        key = f"{p['symbol']}|{p['bar']}|{p['dir']}|candidate"
+        if key in SIG_SENT: continue
+        if kept >= SIG_CAND_MAX_PER_ROUND:
+            dropped += 1; continue
+        kept += 1
+        queue.append((key, sig_format_candidate(p)))
+    if dropped:
+        sig_log(f"候选收紧：本轮{len(cands)}条只推量比前{kept}，"
+                f"压下{dropped}条（下轮仍新形态再议）")
     for p in passed:
         stage = p.get("stage", "confirm")
-        fmt = sig_format_candidate if stage == "candidate" \
-            else sig_format_signal
-        queue.append((f"{p['symbol']}|{p['bar']}|{p['dir']}|{stage}",
-                      fmt(p)))
+        if stage == "candidate": continue
+        if stage == "watch":
+            queue.append((f"watch|{p['symbol']}", sig_format_watch(p)))
+        else:
+            queue.append((f"{p['symbol']}|{p['bar']}|{p['dir']}|{stage}",
+                          sig_format_signal(p)))
+    for p in divs:
+        queue.append((f"div|{p['symbol']}|{p['dir']}",
+                      sig_format_divergence(p), p))
+    for p in fibs:
+        queue.append((f"fib|{p['symbol']}", sig_format_fib(p)))
+    for p in ma200s:
+        queue.append((f"ma200|{p['symbol']}", sig_format_ma200(p)))
+    for p in div_notices:
+        queue.append((f"divinval|{p['symbol']}|{p['dir']}|{int(now)}",
+                      sig_format_div_inval(p)))
     queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p))
               for p in oi_passed]
     queue += [(f"{p['symbol']}|逼空", sig_format_squeeze(p))
@@ -1178,7 +1637,9 @@ def signal_scan_and_push(topn=None, dry_run=False):
     queue += [(f"listing-push|{p['exchange']}|{p['id']}|{p['symbol']}",
                sig_format_listing(p)) for p in listings]
     sent = 0
-    for key, msg in queue:
+    for item in queue:
+        key, msg = item[0], item[1]
+        payload = item[2] if len(item) > 2 else None
         legacy = key.rsplit("|", 1)[0]
         if key in SIG_SENT or (key.endswith("|confirm")
                                and legacy in SIG_SENT):
@@ -1188,6 +1649,9 @@ def signal_scan_and_push(topn=None, dry_run=False):
         try:
             if sig_send_tg(token, chat_id, msg):
                 SIG_SENT[key] = now; sent += 1; sig_log(f"已推 {key}")
+                if payload is not None:  # 背离记失效位，越过推失效通知
+                    SIG_SENT[f"divinv|{payload['symbol']}|"
+                             f"{payload['dir']}"] = payload["extreme"]
             else:
                 sig_log(f"TG 返回非 ok {key}")
         except Exception as e:
