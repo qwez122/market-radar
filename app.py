@@ -245,7 +245,10 @@ SIG_SQUEEZE_PRESELECT = 15
 SIG_SQUEEZE_NEG_FUNDING_MAX = -0.10  # 负费率镜像（RED -1.57%）：空头付费逼空
 SIG_LOW_VOL = 2_000_000              # 形态候选低量标注线（24h成交额$）
 SIG_CAND_FRESH_MIN = 30              # 候选只推30min内新形态（2026-12-31收紧，防爆炸式推送；确认仍6h）
-SIG_CAND_MAX_PER_ROUND = 3           # 每轮候选最多3条（按综合分排序，量比只作门槛），确认/逼空/上币不限
+SIG_CAND_MAX_PER_ROUND = 3           # 每轮候选最多3条（按综合分排序，量比只作门槛）
+SIG_ROUND_MAX = 4                    # 每轮总上限（2027-01-01爆炸9条后加中央仲裁）
+SIG_WATCH_PUSH_MAX = 1               # 粘合观察每轮最多1条且只在总量未满时推
+SIG_EXEMPT_KINDS = {"上币催化", "逼空进行中", "黄金盯盘"}  # 时效强，豁免总量单独计
 # ---- 2026-12-31 学习总结六改进（用户批准一起改）----
 # 2) 粘合观察：15m八线粘合先报观察（按紧度/量比/成交额质量排序，时长不优先），站上八线+量比>=1.2推候选
 #    （MYX式安静站上：实体小量小，现大实体标准会晚报至第二段）
@@ -674,6 +677,73 @@ def _sig_push_log(key, msg, meta=None, dry_run=False):
 
 def sig_conf_tier(score):
     return "强" if score >= 4 else ("中" if score >= 2 else "弱")
+
+def sig_prio(meta):
+    """推送优先级（小=先）：确认强 > MA200再穿越强 > 确认中 >
+    候选强 > 候选中 > 再穿越中 > 其他强档 > 上冲/下蹲确认 >
+    其他中档 > 粘合观察。"""
+    kind, tier = meta.get("kind"), meta.get("tier")
+    if kind == "确认":
+        return 0 if tier == "强" else 2
+    if kind == "MA200再穿越":
+        return 1 if tier == "强" else 5
+    if kind == "形态候选":
+        return 3 if tier == "强" else 4
+    if kind == "粘合观察":
+        return 9
+    if kind == "下蹲再穿确认":
+        return 7
+    return 6 if tier == "强" else 8
+
+def sig_arbitrate(queue, sent=None):
+    """中央仲裁（2027-01-01 14:37一轮9条爆炸后加）：弱档不推、
+    同币同轮合并一条、总量上限SIG_ROUND_MAX、粘合观察最多1条；
+    上币/逼空/黄金时效强豁免总量单独计。截断/拦截/合并全记日志。
+    queue=[(key,msg,meta)]，meta需含kind/symbol/tier/score。"""
+    sent = SIG_SENT if sent is None else sent
+    exempt, items = [], []
+    stats = {"dedup": 0, "weak": 0, "merged": 0, "truncated": 0,
+             "watch_dropped": 0}
+    for key, msg, meta in queue:
+        meta = dict(meta or {})
+        legacy = key.rsplit("|", 1)[0]
+        if key in sent or (key.endswith("|confirm") and legacy in sent):
+            stats["dedup"] += 1; continue
+        if meta.get("kind") in SIG_EXEMPT_KINDS:
+            exempt.append((key, msg, meta)); continue
+        if meta.get("tier") == "弱":
+            stats["weak"] += 1; continue
+        items.append([key, msg, meta])
+    items.sort(key=lambda x: (sig_prio(x[2]), -(x[2].get("score") or 0)))
+    by_sym, merged_notes = {}, {}
+    for it in items:                    # 同币只留优先级最高一条
+        sym = it[2].get("symbol")
+        if sym and sym in by_sym:
+            stats["merged"] += 1
+            merged_notes.setdefault(sym, []).append(it[2].get("kind"))
+            continue
+        if sym:
+            by_sym[sym] = it
+    items = [it for it in items
+             if not it[2].get("symbol")
+             or by_sym[it[2]["symbol"]] is it]
+    for sym, kinds in merged_notes.items():
+        it = by_sym[sym]
+        it[1] += f"\n同轮另有信号：{'、'.join(kinds)}（同币已合并）"
+    kept, watch_kept = [], 0
+    for it in items:
+        if it[2].get("kind") == "粘合观察" and watch_kept >= SIG_WATCH_PUSH_MAX:
+            stats["watch_dropped"] += 1; continue
+        if len(kept) >= SIG_ROUND_MAX:
+            stats["truncated"] += 1; continue
+        if it[2].get("kind") == "粘合观察":
+            watch_kept += 1
+        kept.append(tuple(it))
+    sig_log(f"推送仲裁 入队{len(queue)} 推{len(kept)}（豁免{len(exempt)}）"
+            f" 截断{stats['truncated']} 弱档拦{stats['weak']}"
+            f" 同币合并{stats['merged']} 粘合压下{stats['watch_dropped']}"
+            f" 去重{stats['dedup']}")
+    return exempt + kept
 
 def sig_quality_score(p):
     """综合分（训练结论）：费率分位/粘合时长档/BTC大势/OI跟进。
@@ -2152,7 +2222,8 @@ def signal_scan_and_push(topn=None, dry_run=False):
         kept += 1
         queue.append((key, sig_format_candidate(p),
                       {"symbol": p["symbol"], "price": p["price"],
-                       "kind": "形态候选"}))
+                       "kind": "形态候选", "tier": p.get("tier"),
+                       "score": p.get("score")}))
     if dropped:
         sig_log(f"候选收紧：本轮{len(cands)}条只推综合分前{kept}，"
                 f"压下{dropped}条（下轮仍新形态再议）")
@@ -2160,31 +2231,36 @@ def signal_scan_and_push(topn=None, dry_run=False):
         stage = p.get("stage", "confirm")
         if stage == "candidate": continue
         if stage == "watch":
+            _ws = sig_watch_score(p)
             queue.append((f"watch|{p['symbol']}", sig_format_watch(p),
                           {"symbol": p["symbol"], "price": p["price"],
-                           "kind": "粘合观察"}))
+                           "kind": "粘合观察",
+                           "tier": sig_conf_tier(_ws), "score": _ws}))
         else:
             queue.append((f"{p['symbol']}|{p['bar']}|{p['dir']}|{stage}",
                           sig_format_signal(p),
                           {"symbol": p["symbol"], "price": p["price"],
-                           "kind": "确认"}))
+                           "kind": "确认", "tier": p.get("tier"),
+                           "score": p.get("score")}))
     for p in divs:
         queue.append((f"div|{p['symbol']}|{p['dir']}",
                       sig_format_divergence(p),
                       {"symbol": p["symbol"], "price": p["price"],
                        "kind": "背离共振", "dir": p["dir"],
-                       "extreme": p["extreme"]}))
+                       "extreme": p["extreme"],
+                       "tier": "强" if p["score"] >= 7 else "中",
+                       "score": p["score"]}))
     for p in fibs:
         queue.append((f"fib|{p['symbol']}", sig_format_fib(p),
                       {"symbol": p["symbol"], "price": p["price"],
-                       "kind": "61.8回踩确认"}))
+                       "kind": "61.8回踩确认", "tier": "中", "score": 2}))
     recross_syms = {p["symbol"] for p in recrosses[:SIG_MA200_RECROSS_MAX]}
     for p in ma200s:
         if p["symbol"] in recross_syms:
             continue                    # 同币已有15m再穿越独立推送，不重复
         queue.append((f"ma200|{p['symbol']}", sig_format_ma200(p),
                       {"symbol": p["symbol"], "price": p["price"],
-                       "kind": "MA200放量站稳"}))
+                       "kind": "MA200放量站稳", "tier": "中", "score": 2}))
     kept = 0
     for p in recrosses:                 # MA200再穿越每轮限量、去重不占名额
         key = f"ma200recross|{p['symbol']}|{p['ts']}"
@@ -2193,14 +2269,16 @@ def signal_scan_and_push(topn=None, dry_run=False):
         kept += 1
         queue.append((key, sig_format_ma200_recross(p),
                       {"symbol": p["symbol"], "price": p["price"],
-                       "kind": "MA200再穿越"}))
+                       "kind": "MA200再穿越", "tier": p.get("tier"),
+                       "score": p.get("score")}))
     for p in div_notices:
         queue.append((f"divinval|{p['symbol']}|{p['dir']}|{int(now)}",
                       sig_format_div_inval(p),
                       {"symbol": p["symbol"], "price": p["price"],
-                       "kind": "背离失效"}))
+                       "kind": "背离失效", "tier": "中", "score": 2}))
     queue += [(f"{p['symbol']}|OI启动|多", sig_format_oi_start(p),
-               {"symbol": p["symbol"], "price": p["price"], "kind": "OI启动"})
+               {"symbol": p["symbol"], "price": p["price"], "kind": "OI启动",
+                "tier": "中", "score": 2})
               for p in oi_passed]
     queue += [(f"{p['symbol']}|逼空", sig_format_squeeze(p),
                {"symbol": p["symbol"], "price": p["price"],
@@ -2210,15 +2288,18 @@ def signal_scan_and_push(topn=None, dry_run=False):
                {"symbol": p["symbol"], "price": None, "kind": "上币催化"})
               for p in listings]
     queue += golds                      # 仅干跑时有（真推走公告线程）
-    for items, cap, keyfn, fmt, kind in (
+    for items, cap, keyfn, fmt, kind, tierfn in (
             (bursts, SIG_BURST_MAX,
-             lambda p: f"burst|{p['symbol']}", sig_format_burst, "爆量异动"),
+             lambda p: f"burst|{p['symbol']}", sig_format_burst, "爆量异动",
+             lambda p: sig_burst_tier(p)),
             (squats, SIG_SQUAT_MAX,
              lambda p: f"squat|{p['symbol']}|{p['dir']}|{p['ts']}",
-             sig_format_squat, "下蹲再穿确认"),
+             sig_format_squat, "下蹲再穿确认",
+             lambda p: "强" if p["rvol"] >= 3 else "中"),
             (pins, SIG_PIN_MAX,
              lambda p: f"pin|{p['symbol']}|{p['tf']}|{p['dir']}|{p['ts']}",
-             sig_format_pin, "长影线反转")):
+             sig_format_pin, "长影线反转",
+             lambda p: "强" if p["shadow_mult"] >= 4 else "中")):
         kept = 0                        # 每轮限量（去重的不占名额）
         for p in items:
             key = keyfn(p)
@@ -2226,7 +2307,10 @@ def signal_scan_and_push(topn=None, dry_run=False):
             if kept >= cap: break
             kept += 1
             queue.append((key, fmt(p), {"symbol": p["symbol"],
-                                        "price": p["price"], "kind": kind}))
+                                        "price": p["price"], "kind": kind,
+                                        "tier": tierfn(p),
+                                        "score": p.get("score", 2)}))
+    queue = sig_arbitrate(queue)
     sent = 0
     for item in queue:
         key, msg = item[0], item[1]
